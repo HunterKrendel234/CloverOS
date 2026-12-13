@@ -54,18 +54,21 @@
 <div class="code-block"><div class="code-head"><span>ini</span><button class="code-copy" type="button">Копировать</button></div><pre><code>[wifi]
 ssid=имя_вашего_роутера
 psk=пароль_роутера
-ap_psk=cloverwifi</code></pre></div>
+ap_psk=cloverwifi
+client_hostname=clover-test</code></pre></div>
 <ul>
   <li><strong>Пустые <code>ssid</code> и <code>psk</code>:</strong> поднимается точка доступа <code>clover-XXXX</code> с IP <code>192.168.11.1</code> и паролем <code>ap_psk</code> (от 8 символов).</li>
   <li><strong>Заполненные <code>ssid</code> и <code>psk</code>:</strong> дрон подключается к роутеру. Если за 30 секунд сеть недоступна, система автоматически откатывается в режим точки доступа.</li>
+  <li><code>client_hostname</code> задаёт имя при успешном подключении к роутеру. Пустое или недопустимое значение даёт <code>clover</code>. Используйте до 63 латинских букв, цифр и дефисов, с буквой или цифрой в начале и конце. Имя приводится к нижнему регистру и передаётся по DHCP. В режиме «Раздача» эта настройка не применяется.</li>
 </ul>
 <div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div><pre><code>sudo nano /boot/firmware/clover-wifi.ini
 sudo systemctl restart clover-wifi</code></pre></div>
+<p>Если запущен Clever Show и в <code>client.ini</code> задано <code>id = /hostname</code>, выполните <code>sudo systemctl restart clover-show</code> после изменения имени. Если сервер сохраняет отключённые строки, удалите старую строку или перезапустите сервер, чтобы увидеть новый ID.</p>
 
 <h2>2. Веб-панель управления</h2>
 <ol>
   <li>В режиме «Раздача» подключитесь к <code>clover-XXXX</code> с паролем <code>cloverwifi</code> (или вашим <code>ap_psk</code>).</li>
-  <li>Откройте <code>http://192.168.11.1/</code>. В режиме «Клиент» откройте <code>http://clover.local/</code> или узнайте IP дрона у роутера.</li>
+  <li>Откройте <code>http://192.168.11.1/</code>. В режиме «Клиент» используйте <code>http://&lt;имя&gt;.local/</code> (по умолчанию <code>http://clover.local/</code>) или узнайте IP дрона у роутера.</li>
   <li>На вкладке «Обзор» проверьте видео, батарею и дальномер. В «Терминале» войдите как <code>clover</code> с паролем <code>clover</code> и <a href="config.html#selfcheck">запустите самодиагностику</a>.</li>
 </ol>
 <p>Для работы панели достаточно соединения с дроном. Интернет ей не нужен.</p>

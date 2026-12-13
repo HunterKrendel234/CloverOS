@@ -24,6 +24,7 @@ install -d "$ROOTFS/etc/clover" "$ROOTFS/usr/share/clover" "$ROOTFS/usr/local/sb
 install -D -m 0644 "$REPO_ROOT/system/etc/clover/autocalib.yaml" "$ROOTFS/etc/clover/autocalib.yaml"
 install -D -m 0644 "$REPO_ROOT/system/etc/apt/apt.conf.d/99clover-no-periodic-updates" \
     "$ROOTFS/etc/apt/apt.conf.d/99clover-no-periodic-updates"
+# Keep the writable boot config and recovery template on the same Wi-Fi defaults.
 install -D -m 0644 "$REPO_ROOT/system/clover-wifi.ini" "$ROOTFS/boot/firmware/clover-wifi.ini"
 install -D -m 0644 "$REPO_ROOT/system/clover-wifi.ini" "$ROOTFS/usr/share/clover/clover-wifi.ini"
 install -D -m 0755 "$REPO_ROOT/system/clover-wifi-manager.py" "$ROOTFS/usr/local/sbin/clover-wifi-manager.py"

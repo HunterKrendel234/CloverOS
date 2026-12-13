@@ -7,14 +7,17 @@ import argparse
 import configparser
 import logging
 import re
+import socket
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 
 LOG = logging.getLogger("clover-wifi-manager")
 AP_PROFILE = "clover-hotspot"
 CLIENT_PROFILE = "clover-client"
+DEFAULT_HOSTNAME = "clover"
 
 
 def run(command: list[str], timeout: float = 20.0, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -73,6 +76,50 @@ def read_credentials(path: Path) -> tuple[str, str]:
     """Backward-compatible credentials helper for existing local automation."""
     ssid, psk, _ap_psk = read_wifi_config(path)
     return ssid, psk
+
+
+def client_hostname(value: str) -> str:
+    value = value.strip()
+    if not value:
+        return DEFAULT_HOSTNAME
+    name = value.lower()
+    if (value.isascii() and re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", name)
+            and not re.fullmatch(r"localhost|[0-9]+|0x[0-9a-f]+", name)):
+        return name
+    LOG.warning("Invalid [wifi] client_hostname %r; using %s", value, DEFAULT_HOSTNAME)
+    return DEFAULT_HOSTNAME
+
+
+def update_hosts(path: Path, hostname: str) -> None:
+    path = path.resolve()
+    current = path.read_text(encoding="utf-8", errors="surrogateescape")
+    updated, count = re.subn(
+        r"(?m)^([ \t]*127\.0\.1\.1)(?=[ \t#]|$)(?:([ \t]+)[^ \t#\r\n]+)?",
+        lambda match: f"{match[1]}{match[2] or ' '}{hostname}",
+        current,
+    )
+    if count == 0:
+        separator = "\n" if current and not current.endswith("\n") else ""
+        updated = f"{current}{separator}127.0.1.1 {hostname}\n"
+    if updated == current:
+        return
+
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".hosts-", delete=False) as file:
+        staged = Path(file.name)
+    try:
+        staged.write_text(updated, encoding="utf-8", errors="surrogateescape")
+        staged.chmod(path.stat().st_mode & 0o777)
+        staged.replace(path)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def apply_client_hostname(hostname: str) -> None:
+    previous = socket.gethostname()
+    run(["hostnamectl", "--static", "--transient", "set-hostname", hostname])
+    update_hosts(Path("/etc/hosts"), hostname)
+    if previous != hostname:
+        run_optional(["systemctl", "try-restart", "avahi-daemon.service"], "Could not refresh mDNS hostname")
 
 
 def wifi_interface() -> str:
@@ -140,7 +187,7 @@ def start_ap(interface: str, ap_psk: str = "cloverwifi") -> None:
     LOG.info("Clover hotspot active as clover-%s at 192.168.11.1/24", suffix)
 
 
-def start_client(interface: str, ssid: str, psk: str) -> bool:
+def start_client(interface: str, ssid: str, psk: str, hostname: str) -> bool:
     try:
         if not profile_exists(CLIENT_PROFILE):
             run(["nmcli", "connection", "add", "type", "wifi", "ifname", interface, "con-name", CLIENT_PROFILE, "ssid", ssid, "autoconnect", "no"])
@@ -153,7 +200,12 @@ def start_client(interface: str, ssid: str, psk: str) -> bool:
             "wifi-sec.key-mgmt", "wpa-psk",
             "wifi-sec.psk", psk,
             "ipv4.method", "auto",
+            "ipv4.dhcp-fqdn", "",
+            "ipv4.dhcp-hostname", hostname,
+            "ipv4.dhcp-send-hostname", "yes",
             "ipv6.method", "auto",
+            "ipv6.dhcp-hostname", hostname,
+            "ipv6.dhcp-send-hostname", "yes",
         ])
         if profile_exists(AP_PROFILE):
             run(["nmcli", "connection", "modify", AP_PROFILE, "connection.autoconnect", "no"])
@@ -190,9 +242,12 @@ def main(argv: list[str] | None = None) -> int:
         run(["nmcli", "radio", "wifi", "on"])
         interface = wifi_interface()
         run(["nmcli", "device", "set", interface, "managed", "yes"])
-        if ssid and psk and start_client(interface, ssid, psk):
-            LOG.info("Connected to configured Wi-Fi network %r", ssid)
-            return 0
+        if ssid and psk:
+            hostname = client_hostname(config.get("wifi", "client_hostname", fallback=""))
+            if start_client(interface, ssid, psk, hostname):
+                apply_client_hostname(hostname)
+                LOG.info("Connected to configured Wi-Fi network %r as %s", ssid, hostname)
+                return 0
         if bool(ssid) != bool(psk):
             LOG.warning("SSID and PSK must both be set; using Clover hotspot mode")
         start_ap(interface, ap_psk)

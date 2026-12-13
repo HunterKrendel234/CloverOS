@@ -30,6 +30,14 @@ WIFI_SPEC.loader.exec_module(wifi_manager)
 
 
 class ConfigTests(unittest.TestCase):
+    def test_copter_id_tracks_hostname_unless_overridden(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = ShowConfig(Path(temporary) / "client.ini")
+            with patch("clover_show.config.socket.gethostname", return_value="clover-test"):
+                self.assertEqual(config.client_id(), "clover-test")
+                config.set("", "id", "custom-drone")
+                self.assertEqual(config.client_id(), "custom-drone")
+
     def test_bom_quoted_values_section_comments_and_lists(self):
         data = ShowConfig.parse(
             b'\xef\xbb\xbfid = "Drone #2; east" ; trailing comment\n'
@@ -216,6 +224,42 @@ class FailsafeTests(unittest.TestCase):
 
 
 class WifiConfigTests(unittest.TestCase):
+    def test_client_hostname_defaults_and_validates_a_single_dns_label(self):
+        for value, expected in (("", "clover"), ("  ", "clover"), (" Clover-TEST ", "clover-test"),
+                                ("7-drone", "7-drone"), ("a", "a"), ("a" * 63, "a" * 63)):
+            with self.subTest(value=value):
+                self.assertEqual(wifi_manager.client_hostname(value), expected)
+        for value in ("a" * 64, "-drone", "drone-", "bad_name", "drone.local", "two names", "дрoн",
+                      "localhost", "127", "0x7f000001", "name\n127.0.0.1 other"):
+            with self.subTest(value=value), self.assertLogs(wifi_manager.LOG, level="WARNING"):
+                self.assertEqual(wifi_manager.client_hostname(value), "clover")
+
+    def test_hosts_mapping_preserves_other_names_and_reverts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "hosts"
+            original = "127.0.0.1 localhost\n127.0.1.1\tclover local-alias # managed\n::1 localhost\n"
+            path.write_text(original, encoding="utf-8")
+            wifi_manager.update_hosts(path, "clover-test")
+            self.assertEqual(path.read_text(encoding="utf-8"), original.replace("clover ", "clover-test "))
+            wifi_manager.update_hosts(path, "clover")
+            self.assertEqual(path.read_text(encoding="utf-8"), original)
+            path.write_text("127.0.0.1 localhost", encoding="utf-8")
+            wifi_manager.update_hosts(path, "clover")
+            self.assertEqual(path.read_text(encoding="utf-8"), "127.0.0.1 localhost\n127.0.1.1 clover\n")
+
+    def test_client_profile_sends_hostname_in_dhcp(self):
+        active = type("CommandResult", (), {"stdout": "clover-client:wlan0\n"})()
+        with patch.object(wifi_manager, "profile_exists", return_value=True), \
+                patch.object(wifi_manager, "configure_broadcast_route"), \
+                patch.object(wifi_manager, "run", return_value=active) as run:
+            self.assertTrue(wifi_manager.start_client("wlan0", "router", "abcdefgh", "clover-test"))
+        profile, *_ = [call.args[0] for call in run.call_args_list]
+        for family in ("ipv4", "ipv6"):
+            key = f"{family}.dhcp-hostname"
+            self.assertEqual(profile[profile.index(key) + 1], "clover-test")
+            key = f"{family}.dhcp-send-hostname"
+            self.assertEqual(profile[profile.index(key) + 1], "yes")
+
     def test_optional_ap_psk_parsing_and_default(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "wifi.ini"
@@ -235,11 +279,14 @@ class WifiConfigTests(unittest.TestCase):
         self.assertIn("192.168.11.1/24", modify)
 
     def test_empty_client_and_fallback_configuration(self):
-        for ini, client_ok, use_ap in (
-            ("", False, True),
-            ("[wifi]\nssid=router\npsk=abcdefgh\n", True, False),
-            ("[wifi]\nssid=router\npsk=abcdefgh\n", False, True),
-            ("[wifi]\nssid=router\n", False, True),
+        for ini, client_ok, expected in (
+            ("", False, None),
+            ("[wifi]\nssid=router\npsk=abcdefgh\n", True, "clover"),
+            ("[wifi]\nssid=router\npsk=abcdefgh\nclient_hostname=Clover-Test\n", True, "clover-test"),
+            ("[wifi]\nssid=router\npsk=abcdefgh\nclient_hostname=bad_name\n", True, "clover"),
+            ("[wifi]\nssid=router\npsk=abcdefgh\nclient_hostname=clover-test\n", False, "clover-test"),
+            ("[wifi]\nssid=router\nclient_hostname=clover-test\n", False, None),
+            ("[wifi]\nclient_hostname=clover-test\n", False, None),
         ):
             with self.subTest(ini=ini, client_ok=client_ok), tempfile.TemporaryDirectory() as temporary:
                 boot = Path(temporary) / "wifi.ini"
@@ -247,14 +294,21 @@ class WifiConfigTests(unittest.TestCase):
                 with patch.object(wifi_manager, "wifi_interface", return_value="wlan0"), \
                         patch.object(wifi_manager, "run") as run, \
                         patch.object(wifi_manager, "start_client", return_value=client_ok) as client, \
+                        patch.object(wifi_manager, "apply_client_hostname") as apply_hostname, \
                         patch.object(wifi_manager, "start_ap") as ap:
                     result = wifi_manager.main(["--boot-config", str(boot),
                                                 "--config", str(boot)])
                 self.assertEqual(result, 0)
-                self.assertEqual(ap.called, use_ap)
-                self.assertEqual(client.called, "psk=" in ini)
                 self.assertEqual(run.call_args_list[0].args[0], ["rfkill", "unblock", "wifi"])
-                if use_ap:
+                if expected is not None:
+                    client.assert_called_once_with("wlan0", "router", "abcdefgh", expected)
+                else:
+                    client.assert_not_called()
+                if client_ok:
+                    apply_hostname.assert_called_once_with(expected)
+                    ap.assert_not_called()
+                else:
+                    apply_hostname.assert_not_called()
                     ap.assert_called_once_with("wlan0", "cloverwifi")
 
     def test_ap_profile_uses_configured_password(self):

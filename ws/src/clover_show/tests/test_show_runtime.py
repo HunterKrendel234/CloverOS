@@ -346,6 +346,13 @@ class RuntimeTests(unittest.TestCase):
         self.node.network._action("id", {"new_id": "BenchDrone"})
         self.assertEqual(self.node.network.client_id, "benchdrone")
 
+    def test_git_version_falls_back_to_installed_cloveros_release(self):
+        version_file = Path(self.temporary.name) / "clover-version"
+        version_file.write_text("v1.8\n", encoding="utf-8")
+        with patch.object(self.client_module.subprocess, "check_output", side_effect=OSError), \
+                patch.object(self.client_module, "Path", return_value=version_file):
+            self.assertEqual(self.node._git_version(), "v1.8")
+
     def test_laptop_config_request_over_tcp(self):
         self.node.config.set("BROADCAST", "use", False)
         self.node.config.set("TELEMETRY", "transmit", False)
@@ -376,6 +383,22 @@ class RuntimeTests(unittest.TestCase):
             finally:
                 self.node.network.stop()
 
+    def test_closed_socket_during_shutdown_is_not_reported_as_connection_reset(self):
+        network = self.node.network
+        self.node.config.set("TELEMETRY", "transmit", False)
+        self.node.logger.reset_mock()
+
+        def closed_during_recv(_size):
+            network._stop_event.set()
+            raise OSError(9, "Bad file descriptor")
+
+        connection = Mock()
+        connection.recv.side_effect = closed_during_recv
+        with patch.object(network, "_connect", return_value=connection):
+            network._run()
+        self.node.logger.warning.assert_not_called()
+        connection.close.assert_called_once_with()
+
     def test_udp_discovery_connects_and_persists_the_laptop_endpoint(self):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender, \
                 socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
@@ -403,14 +426,16 @@ class RuntimeTests(unittest.TestCase):
                 connection, _ = listener.accept()
                 with connection:
                     connection.settimeout(3)
-                    connection.sendall(create_request("id", 1))
+                    connection.sendall(create_request("id", "0042"))
                     decoder = StreamDecoder()
                     messages = []
                     while not messages:
                         chunk = connection.recv(4096)
                         self.assertTrue(chunk)
                         messages = decoder.feed(chunk)
-                    self.assertEqual(messages[0][1]["value"], self.node.network.client_id)
+                    header, payload = messages[0]
+                    self.assertEqual(header["request_id"], "0042")
+                    self.assertEqual(payload["value"], self.node.network.client_id)
                 self.assertIn(f"port = {tcp_port}", self.path.read_text(encoding="utf-8"))
             finally:
                 self.node.network.stop()

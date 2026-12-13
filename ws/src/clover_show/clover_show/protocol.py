@@ -48,7 +48,7 @@ def create_action_message(action: str, args: tuple[Any, ...] | list[Any] = (),
     return create_json_message({"args": args, "kwargs": kwargs or {}}, {"action": action})
 
 
-def create_request(requested_value: str, request_id: int, args: tuple[Any, ...] | list[Any] = (),
+def create_request(requested_value: str, request_id: str | int, args: tuple[Any, ...] | list[Any] = (),
                    kwargs: dict[str, Any] | None = None) -> bytes:
     contents = {
         "requested_value": requested_value,
@@ -59,7 +59,7 @@ def create_request(requested_value: str, request_id: int, args: tuple[Any, ...] 
     return create_message(_json_bytes(contents), "json", "request")
 
 
-def create_response(requested_value: str, request_id: int, value: Any,
+def create_response(requested_value: str, request_id: str | int, value: Any,
                     filetransfer: bool = False) -> bytes:
     headers = {"requested_value": requested_value, "request_id": request_id}
     contents = value if filetransfer else _json_bytes({"value": value})

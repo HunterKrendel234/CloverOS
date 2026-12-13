@@ -338,7 +338,10 @@ class CloverShowNode(Node):
                 ["git", "-C", str(Path(__file__).resolve().parent), "rev-parse", "--short", "HEAD"],
                 stderr=subprocess.DEVNULL, text=True, timeout=1).strip()
         except (OSError, subprocess.SubprocessError):
-            return "unknown"
+            try:
+                return Path("/etc/clover-version").read_text(encoding="utf-8").strip() or "unknown"
+            except OSError:
+                return "unknown"
 
     def start_action(self, telemetry: Any, state: State | None) -> str:
         if not state or not _valid_position(telemetry):
@@ -607,8 +610,11 @@ class ShowNetworkClient:
             if thread and thread.is_alive():
                 thread.join()
 
+    def _running(self) -> bool:
+        return not self._stop_event.is_set() and rclpy.ok()
+
     def _discover(self) -> None:
-        while not self._stop_event.is_set():
+        while self._running():
             if self.config.broadcast_use:
                 self._listen_for_discovery(self.config.broadcast_port)
             self._stop_event.wait(0.5)
@@ -625,13 +631,14 @@ class ShowNetworkClient:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
             sock.bind(("", port))
             sock.settimeout(0.5)
-            while (not self._stop_event.is_set() and self.config.broadcast_use and
-                   self.config.broadcast_port == port):
+            while self._running() and self.config.broadcast_use and self.config.broadcast_port == port:
                 try:
                     packet, _address = sock.recvfrom(65535)
                 except socket.timeout:
                     continue
                 except OSError:
+                    break
+                if not self._running():
                     break
                 endpoint = discovery_endpoint(packet)
                 if endpoint is None or endpoint == self._discovered or self.connected:
@@ -640,7 +647,8 @@ class ShowNetworkClient:
                 self._discovery_event.set()
                 self.node.get_logger().info(f"Discovered Clever Show server at {endpoint[0]}:{endpoint[1]}")
         except OSError as exc:
-            self.node.get_logger().warning(f"UDP discovery listener unavailable: {exc}")
+            if self._running():
+                self.node.get_logger().warning(f"UDP discovery listener unavailable: {exc}")
         finally:
             sock.close()
 
@@ -657,6 +665,9 @@ class ShowNetworkClient:
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 3)
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 5)
             sock.connect(endpoint)
+            if not self._running():
+                sock.close()
+                return None
             sock.settimeout(0.25)
             if endpoint != configured:
                 try:
@@ -667,18 +678,19 @@ class ShowNetworkClient:
             self.node.get_logger().info(f"Connected to Clever Show server {endpoint[0]}:{endpoint[1]}")
             return sock
         except (OSError, UnicodeError, ValueError) as exc:
-            self.node.get_logger().debug(f"Clever Show server {endpoint[0]}:{endpoint[1]} is unavailable: {exc}")
+            if self._running():
+                self.node.get_logger().debug(f"Clever Show server {endpoint[0]}:{endpoint[1]} is unavailable: {exc}")
             sock.close()
             return None
 
     def _run(self) -> None:
-        while not self._stop_event.is_set() and rclpy.ok():
+        while self._running():
             self._discovery_event.clear()
             sock = self._connect()
             if sock is None:
                 self._discovery_event.wait(2.0)
                 continue
-            if self._stop_event.is_set():
+            if not self._running():
                 sock.close()
                 break
             self.server_socket = sock
@@ -686,21 +698,23 @@ class ShowNetworkClient:
             decoder = StreamDecoder()
             self._last_telemetry = 0.0
             try:
-                while not self._stop_event.is_set() and rclpy.ok():
+                while self._running():
                     self._transmit_telemetry()
                     try:
                         data = sock.recv(max(1024, int(self.config.server_buffer_size)))
                     except socket.timeout:
                         continue
-                    if not data:
+                    if not data or not self._running():
                         break
                     for header, content in decoder.feed(data):
                         try:
                             self._process_message(header, content)
                         except Exception as exc:
-                            self.node.get_logger().error(f"Clever Show message handling failed: {exc}")
+                            if self._running():
+                                self.node.get_logger().error(f"Clever Show message handling failed: {exc}")
             except (OSError, ValueError) as exc:
-                self.node.get_logger().warning(f"Clever Show connection reset: {exc}")
+                if self._running():
+                    self.node.get_logger().warning(f"Clever Show connection reset: {exc}")
             finally:
                 self.connected = False
                 self._close_socket()
@@ -732,7 +746,8 @@ class ShowNetworkClient:
         try:
             sock.sendall(packet)
         except OSError as exc:
-            self.node.get_logger().warning(f"Could not send to Clever Show server: {exc}")
+            if self._running():
+                self.node.get_logger().warning(f"Could not send to Clever Show server: {exc}")
             self._close_socket()
 
     def _process_message(self, header: dict[str, Any], content: Any) -> None:
@@ -748,7 +763,7 @@ class ShowNetworkClient:
 
     def _request(self, header: dict[str, Any], content: dict[str, Any]) -> None:
         request_name = str(content.get("requested_value", ""))
-        request_id = int(content.get("request_id", 0))
+        request_id = content.get("request_id", 0)
         kwargs = content.get("kwargs", {}) or {}
         value: Any = None
         binary = request_name == "filetransfer"
