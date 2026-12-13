@@ -187,7 +187,7 @@ def start_ap(interface: str, ap_psk: str = "cloverwifi") -> None:
     LOG.info("Clover hotspot active as clover-%s at 192.168.11.1/24", suffix)
 
 
-def start_client(interface: str, ssid: str, psk: str, hostname: str) -> bool:
+def start_client(interface: str, ssid: str, psk: str, hostname: str = DEFAULT_HOSTNAME) -> bool:
     try:
         if not profile_exists(CLIENT_PROFILE):
             run(["nmcli", "connection", "add", "type", "wifi", "ifname", interface, "con-name", CLIENT_PROFILE, "ssid", ssid, "autoconnect", "no"])

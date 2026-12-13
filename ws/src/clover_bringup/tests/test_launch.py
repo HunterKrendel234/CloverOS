@@ -104,12 +104,56 @@ class LaunchTests(unittest.TestCase):
 
 
 class WifiManagerTests(unittest.TestCase):
-    def test_wifi_starts_when_optional_settings_are_rejected(self):
+    def setUp(self):
         path = BRINGUP.parents[2] / "system/clover-wifi-manager.py"
         spec = importlib.util.spec_from_file_location("clover_wifi_manager", path)
         assert spec and spec.loader
-        wifi = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(wifi)
+        self.wifi = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.wifi)
+
+    def test_client_hostname_from_wifi_config(self):
+        wifi = self.wifi
+        for setting, expected in (
+            ("", "clover"),
+            ("client_hostname=\n", "clover"),
+            ("client_hostname=  7-Rover  \n", "7-rover"),
+            ("client_hostname=rover.local\n", "clover"),
+            ("client_hostname=-rover\n", "clover"),
+            (f"client_hostname={'a' * 64}\n", "clover"),
+        ):
+            with (
+                self.subTest(setting=setting),
+                TemporaryDirectory() as directory,
+                patch.object(wifi, "run"),
+                patch.object(wifi, "wifi_interface", return_value="wlan0"),
+                patch.object(wifi, "start_client", return_value=True) as start_client,
+                patch.object(wifi, "apply_client_hostname") as apply_hostname,
+            ):
+                config = Path(directory) / "clover-wifi.ini"
+                config.write_text(f"[wifi]\nssid=router\npsk=abcdefgh\n{setting}", encoding="utf-8")
+                self.assertEqual(wifi.main(["--config", str(config), "--boot-config", str(config)]), 0)
+                start_client.assert_called_once_with("wlan0", "router", "abcdefgh", expected)
+                apply_hostname.assert_called_once_with(expected)
+
+    def test_client_dhcp_uses_default_or_custom_hostname(self):
+        wifi = self.wifi
+
+        def run(command, **_kwargs):
+            stdout = f"{wifi.CLIENT_PROFILE}:wlan0\n" if "--active" in command else ""
+            return subprocess.CompletedProcess(command, 0, stdout, "")
+
+        for args, expected in (((), "clover"), (("rover-7",), "rover-7")):
+            with self.subTest(args=args), patch.object(subprocess, "run", side_effect=run) as commands:
+                self.assertTrue(wifi.start_client("wlan0", "router", "abcdefgh", *args))
+                profile = ["nmcli", "connection", "modify", wifi.CLIENT_PROFILE]
+                modification = next(call.args[0] for call in commands.call_args_list if call.args[0][:4] == profile)
+                settings = dict(zip(modification[4::2], modification[5::2]))
+                for family in ("ipv4", "ipv6"):
+                    self.assertEqual(settings[f"{family}.dhcp-hostname"], expected)
+                    self.assertEqual(settings[f"{family}.dhcp-send-hostname"], "yes")
+
+    def test_wifi_starts_when_optional_settings_are_rejected(self):
+        wifi = self.wifi
 
         route = ["ip", "route", "replace", "255.255.255.255/32", "dev", "wlan0"]
         isolation = ["nmcli", "connection", "modify", wifi.AP_PROFILE, "802-11-wireless.ap-isolation", "no"]
