@@ -1,6 +1,7 @@
 """Verify MAVROS launch settings and Wi-Fi startup without ROS or hardware."""
 
 import importlib.util
+import math
 from pathlib import Path
 import runpy
 import subprocess
@@ -69,9 +70,108 @@ class LaunchTests(unittest.TestCase):
         include = self.mavros_arguments({})
         self.assertEqual(dict(include.launch_arguments)["respawn_mavros"], "true")
 
+    def test_mavros_jazzy_plugin_parameters(self):
+        config = BRINGUP / "config"
+        plugins = yaml.safe_load((config / "mavros_plugins.yaml").read_text(encoding="utf-8"))
+        self.assertCountEqual(plugins["/**"]["ros__parameters"]["plugin_allowlist"], [
+            "altitude", "command", "distance_sensor", "ftp", "global_position", "imu",
+            "local_position", "manual_control", "param", "px4flow", "rc_io", "setpoint_attitude",
+            "setpoint_position", "setpoint_raw", "setpoint_velocity", "sys_status", "sys_time",
+            "vision_pose",
+        ])
+        params = yaml.safe_load((config / "mavros_px4.yaml").read_text(encoding="utf-8"))
+
+        def plugin(name):
+            return params[f"/**/{name}"]["ros__parameters"]
+
+        self.assertEqual(plugin("sys"), {"heartbeat_rate": 1.0, "conn_timeout": 10.0})
+        self.assertEqual(plugin("time"), {
+            "time_ref_source": "fcu", "timesync_mode": "MAVLINK", "timesync_rate": 10.0,
+            "convergence_window": 500, "max_rtt_sample": 10, "system_time_rate": 1.0,
+        })
+        self.assertFalse(plugin("global_position")["tf.send"])
+        self.assertEqual(plugin("local_position"), {
+            "frame_id": "map", "tf.send": True, "tf.frame_id": "map", "tf.child_frame_id": "base_link",
+        })
+        self.assertEqual(plugin("imu")["frame_id"], "base_link")
+        self.assertAlmostEqual(plugin("imu")["angular_velocity_stdev"], math.radians(0.02))
+        self.assertEqual(plugin("setpoint_attitude"), {"use_quaternion": True, "reverse_thrust": False})
+        self.assertEqual(plugin("setpoint_raw")["thrust_scaling"], 1.0)
+        for name in ("setpoint_position", "setpoint_velocity"):
+            self.assertEqual(plugin(name)["mav_frame"], "LOCAL_NED")
+        self.assertEqual(plugin("vision_pose"), {"tf/listen": False})
+        self.assertEqual(plugin("px4flow")["frame_id"], "px4flow")
+        self.assertAlmostEqual(plugin("px4flow")["ranger_fov"], math.radians(6.8))
+        self.assertEqual(yaml.safe_load(plugin("distance_sensor")["config"]), {
+            "/rangefinder/range": {
+                "subscriber": True, "id": 1, "orientation": "PITCH_270", "covariance": 1,
+            },
+            "/mavros/distance_sensor/rangefinder": {
+                "id": 0, "frame_id": "rangefinder", "field_of_view": 0.5, "orientation": "PITCH_270",
+            },
+        })
+
+    def test_flight_launch_frames_and_feature_switches(self):
+        config = yaml.safe_load((BRINGUP / "config/clover.yaml").read_text(encoding="utf-8"))
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "clover.yaml"
+
+            def graph():
+                path.write_text(yaml.safe_dump(config), encoding="utf-8")
+                actions = self.launch({"config_file": str(path), "led_mode": "external"})
+                nodes = {a.name: a for a in actions if hasattr(a, "name")}
+                components = nodes["clover_camera_container"].composable_node_descriptions
+                return nodes, {c.name: c for c in components}
+
+            nodes, components = graph()
+            self.assertEqual(nodes["main_camera_frame"].arguments, [
+                "--x", "0.05", "--y", "0.0", "--z", "-0.07", "--roll", "3.1415926",
+                "--pitch", "0.0", "--yaw", "-1.5707963", "--frame-id", "base_link",
+                "--child-frame-id", "main_camera_optical"])
+            self.assertEqual(nodes["rangefinder_frame"].arguments, [
+                "--x", "0.0", "--y", "0.0", "--z", "-0.05", "--roll", "0.0",
+                "--pitch", "1.5707963268", "--yaw", "0.0", "--frame-id", "base_link",
+                "--child-frame-id", "rangefinder"])
+            self.assertNotIn("aruco_detect", components)
+            self.assertTrue(components["optical_flow"].parameters[0]["disable_on_vpe"])
+            self.assertEqual(components["vpe_publisher"].parameters[0]["frame_id"], "")
+            self.assertEqual(config["rangefinder"]["pass_statuses"], [0, 6, 7, 11])
+            self.assertEqual(components["camera"].parameters[0]["FrameDurationLimits"], [25000, 25000])
+            config["features"].update(aruco=True, aruco_map=True, aruco_vpe=True)
+            _, components = graph()
+            self.assertEqual(components["aruco_detect"].parameters[0]["corner_refinement_method"], 2)
+            self.assertTrue(components["aruco_detect"].parameters[0]["use_map_markers"])
+            self.assertEqual(components["aruco_map"].parameters[0]["frame_id"], "aruco_map_detected")
+            vpe = components["vpe_publisher"]
+            self.assertEqual(vpe.parameters[0]["frame_id"], "aruco_map_detected")
+            self.assertEqual(vpe.parameters[0]["offset_frame_id"], "aruco_map")
+            self.assertIn(("/vpe_publisher/pose_cov", "/aruco_map/pose"), vpe.remappings)
+            config["aruco"]["placement"] = "ceiling"
+            self.assertTrue(graph()[1]["aruco_map"].parameters[0]["flip_vertical"])
+            config["aruco"]["placement"] = "unknown"
+            self.assertEqual(graph()[1]["aruco_map"].parameters[0]["known_vertical"], "")
+
+    def test_calibrations_scale_v024_full_field_coefficients(self):
+        for path in (BRINGUP / "camera_info").glob("fisheye_cam_*.yaml"):
+            info = yaml.safe_load(path.read_text(encoding="utf-8"))
+            with self.subTest(path=path):
+                scale = info["image_width"] / 640
+                self.assertEqual(info["image_height"], scale * 480)
+                self.assertEqual(info["distortion_model"], "plumb_bob")
+                self.assertEqual(info["distortion_coefficients"]["data"],
+                                 [0.215356885, -0.117472846, -0.000306197672, -0.000109444025,
+                                  -0.00453657258, 0.573090623, -0.127574577, -0.0286125589])
+                for key, indices, values in [
+                    ("camera_matrix", (0, 2, 4, 5), (332.47884746146343, 320, 333.1761847948052, 240)),
+                    ("projection_matrix", (0, 2, 5, 6),
+                     (332.47884746146343, 324.38022493658536, 333.1761847948052, 219.6445547142857)),
+                ]:
+                    for index, value in zip(indices, values):
+                        self.assertAlmostEqual(info[key]["data"][index], value * scale, places=9)
+
     def test_bridge_modes_and_explicit_override(self):
         for settings, expected in (
-            ({}, "udp-pb://0.0.0.0:14555@:14550"),
+            ({}, "tcp-l://0.0.0.0:5760"),
             ({"gcs_bridge": "udp-pb"}, "udp-pb://0.0.0.0:14555@:14550"),
             ({"gcs_bridge": "udp-b"}, "udp-b://0.0.0.0:14555@:14550"),
             ({"gcs_bridge": "udp"}, "udp://0.0.0.0:14550@"),

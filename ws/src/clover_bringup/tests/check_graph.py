@@ -17,8 +17,8 @@ import yaml
 from ament_index_python.packages import get_package_share_directory
 import cv2
 from clover_msgs.srv import SetPosition, SetVelocity
-from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, TransformStamped
-from mavros_msgs.msg import OpticalFlowRad, PositionTarget, State, TimesyncStatus
+from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, TransformStamped, TwistStamped, Vector3Stamped
+from mavros_msgs.msg import AttitudeTarget, OpticalFlowRad, PositionTarget, State
 import numpy as np
 import rclpy
 from rclpy.duration import Duration
@@ -28,7 +28,7 @@ from rclpy.qos import (DurabilityPolicy, LivelinessPolicy, QoSCompatibility, QoS
                        qos_check_compatible, qos_profile_sensor_data)
 from rcl_interfaces.srv import GetParameters
 from rosgraph_msgs.msg import Clock
-from sensor_msgs.msg import CameraInfo, Image, Imu, Range
+from sensor_msgs.msg import CameraInfo, Image, Range
 from tf2_msgs.msg import TFMessage
 from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
 
@@ -50,15 +50,19 @@ def stop_component(child):
         child.wait()
 
 
-def check_mavros_parameters(node):
+def check_mavros_parameters(node, fcu_url, gcs_url):
     expected = {
-        "/mavros_node": {"gcs_url": "tcp-l://0.0.0.0:5760"},
+        "/mavros_node": {"fcu_url": fcu_url, "gcs_url": gcs_url},
         "time": {"timesync_mode": "MAVLINK", "timesync_rate": 10.0, "system_time_rate": 1.0,
-                 "convergence_window": 100, "max_rtt_sample": 10},
+                 "convergence_window": 500, "max_rtt_sample": 10},
         "imu": {"frame_id": "base_link", "angular_velocity_stdev": 0.00034906585039886593},
         "local_position": {"frame_id": "map", "tf.send": True, "tf.child_frame_id": "base_link"},
         "px4flow": {"frame_id": "px4flow", "ranger_min_range": 0.3, "ranger_max_range": 5.0},
         "setpoint_raw": {"thrust_scaling": 1.0},
+        "setpoint_position": {"mav_frame": "LOCAL_NED"},
+        "setpoint_velocity": {"mav_frame": "LOCAL_NED"},
+        "setpoint_attitude": {"use_quaternion": True, "reverse_thrust": False},
+        "vision_pose": {"tf/listen": False},
     }
     for plugin, params in expected.items():
         node_path = plugin if plugin.startswith("/") else f"/mavros/{plugin}"
@@ -120,6 +124,47 @@ def check_mavros_flow(node, peer, reliable):
         node.destroy_publisher(publisher)
 
 
+def check_mavros_setpoints(node, peer, reliable):
+    """Capture MAVROS output on the test process's private loopback UDP socket."""
+    with ExitStack() as cleanup:
+        def publisher(message_type, suffix):
+            topic = "/mavros/setpoint_raw/" + suffix
+            pub = node.create_publisher(message_type, topic, reliable)
+            cleanup.callback(node.destroy_publisher, pub)
+            spin_until(node, lambda: pub.get_subscription_count() and
+                       node.get_subscriptions_info_by_topic(topic), f"No MAVROS input on {topic}")
+            endpoints = node.get_subscriptions_info_by_topic(topic)
+            assert [(e.node_namespace, e.node_name) for e in endpoints] == [("/mavros", "setpoint_raw")]
+            return pub
+
+        local = publisher(PositionTarget, "local")
+        attitude = publisher(AttitudeTarget, "attitude")
+        # The MAVLink frame enum is NED. The ROS values remain ENU until MAVROS.
+        mask = PositionTarget.IGNORE_AFX | PositionTarget.IGNORE_AFY | PositionTarget.IGNORE_AFZ
+        target = PositionTarget(coordinate_frame=PositionTarget.FRAME_LOCAL_NED, type_mask=mask,
+                                yaw=0.25, yaw_rate=0.125)
+        target.header.frame_id = "map"
+        target.header.stamp = node.get_clock().now().to_msg()
+        target.position.x, target.position.y, target.position.z = 1.0, 2.0, 3.0
+        target.velocity.x, target.velocity.y, target.velocity.z = 0.25, 0.5, 0.75
+        local.publish(target)
+        packet = read_mavlink(peer, 84, "<I11fHBBB", time.monotonic() + 5.0)
+        np.testing.assert_allclose(packet[1:12], (2, 1, -3, 0.5, 0.25, -0.75, 0, 0, 0,
+                                                  np.pi / 2 - 0.25, -0.125), atol=1e-6, rtol=0)
+        assert packet[12] == mask and packet[-1] == PositionTarget.FRAME_LOCAL_NED
+
+        # Clover supplies FLU body rates. The plugin maps them to FRD once.
+        rates = AttitudeTarget(type_mask=AttitudeTarget.IGNORE_ATTITUDE, thrust=0.375)
+        rates.header.frame_id = "base_link"
+        rates.header.stamp = node.get_clock().now().to_msg()
+        rates.orientation.w = 1.0
+        rates.body_rate.x, rates.body_rate.y, rates.body_rate.z = 0.125, 0.25, 0.5
+        attitude.publish(rates)
+        packet = read_mavlink(peer, 82, "<I8fBBB", time.monotonic() + 5.0)
+        np.testing.assert_allclose(packet[5:9], (0.125, -0.25, -0.5, 0.375), atol=1e-6, rtol=0)
+        assert packet[-1] == AttitudeTarget.IGNORE_ATTITUDE
+
+
 def spin_until(node, condition, description, timeout=5.0):
     deadline = time.monotonic() + timeout
     while not condition():
@@ -173,9 +218,9 @@ def check_force_init(node, estimates, pose_input, state_pub, pose):
     assert zero_pose.position.x == 0.0
 
     pose.header.stamp = (Time.from_msg(last_zero.header.stamp) - Duration(seconds=0.04)).to_msg()
-    count = len(estimates)
     pose_input.publish(pose)
-    spin_until(node, lambda: len(estimates) > count, "VPE lost the first real frame after bootstrap")
+    spin_until(node, lambda: estimates[-1].header.stamp == pose.header.stamp,
+               "VPE lost the first real frame after bootstrap")
     real = estimates[-1]
     assert real.header.stamp == pose.header.stamp
     count = len(estimates)
@@ -185,236 +230,294 @@ def check_force_init(node, estimates, pose_input, state_pub, pose):
 
 
 def check_force_init_stops(node, state_pub, reliable):
+    topic = "/flight_test/bootstrap"
+    seen = []
     state_subscribers = state_pub.get_subscription_count()
-    for armed in (True, False):
-        topic = "/flight_test/bootstrap_armed" if armed else "/flight_test/bootstrap_deadline"
-        seen = []
-        sub = node.create_subscription(PoseStamped, topic, seen.append, reliable)
-        command = [
+    with ExitStack() as cleanup:
+        child = subprocess.Popen([
             "ros2", "component", "standalone", "clover_core", "clover_core::VpePublisherNode",
-            "-p", "force_init:=true", "-p", "force_init_timeout:=0.5", "-p", f"output_topic:={topic}",
-        ]
-        with ExitStack() as cleanup:
-            child = subprocess.Popen(command, start_new_session=True)
-            cleanup.callback(stop_component, child)
-            cleanup.callback(node.destroy_subscription, sub)
-            spin_until(node, lambda: state_pub.get_subscription_count() > state_subscribers
-                       and sub.get_publisher_count(), "Bootstrap test endpoints did not match")
+            "-p", "publish_zero:=true", "-p", "force_init_timeout:=1.0",
+            "-p", "force_init_duration:=0.2", "-p", f"output_topic:={topic}",
+        ], start_new_session=True)
+        cleanup.callback(stop_component, child)
+        sub = node.create_subscription(PoseStamped, topic, seen.append, reliable)
+        cleanup.callback(node.destroy_subscription, sub)
+        local = node.create_publisher(PoseStamped, "/mavros/local_position/pose", qos_profile_sensor_data)
+        cleanup.callback(node.destroy_publisher, local)
+        spin_until(node, lambda: state_pub.get_subscription_count() > state_subscribers
+                   and sub.get_publisher_count() and local.get_subscription_count(),
+                   "Bootstrap test endpoints did not match")
 
-            def heartbeat(is_armed):
-                state = State(connected=True, armed=is_armed)
-                state.header.stamp = node.get_clock().now().to_msg()
-                state_pub.publish(state)
+        def heartbeat(armed):
+            state = State(connected=True, armed=armed)
+            state.header.stamp = node.get_clock().now().to_msg()
+            state_pub.publish(state)
 
-            heartbeat(False)
-            spin_until(node, lambda: bool(seen), "Bootstrap did not start")
-            heartbeat(armed)
-            spin_for(node, 0.2 if armed else 0.6)
-            count = len(seen)
-            # Disarming or receiving a new heartbeat must not restart a spent bootstrap.
-            heartbeat(False)
-            spin_for(node, 0.25)
-            assert len(seen) == count, "Bootstrap restarted after arming or its deadline"
-        spin_until(node, lambda: state_pub.get_subscription_count() == state_subscribers,
-                   "Bootstrap test node did not leave the graph")
+        heartbeat(False)
+        spin_until(node, lambda: bool(seen), "Bootstrap did not start")
+        pose = PoseStamped()
+        pose.header.frame_id = "map"
+        pose.header.stamp = node.get_clock().now().to_msg()
+        pose.pose.orientation.w = 1.0
+        local.publish(pose)
+        spin_for(node, 0.45)
+        count = len(seen)
+        spin_for(node, 0.25)
+        assert len(seen) == count, "Bootstrap ignored the local-position duration"
+        spin_until(node, lambda: len(seen) > count, "Bootstrap did not resume after local pose loss")
+        heartbeat(True)
+        spin_for(node, 0.15)
+        count = len(seen)
+        spin_for(node, 0.25)
+        assert len(seen) == count, "Synthetic VPE poses were published while armed"
 
 
 def check_vpe_anchor(node, state_pub, reliable):
     estimates = []
     topic = "/flight_test/anchored_vision_pose"
-    state_subscribers = state_pub.get_subscription_count()
     with ExitStack() as cleanup:
         child = subprocess.Popen([
             "ros2", "component", "standalone", "clover_core", "clover_core::VpePublisherNode",
-            "-p", "offset_frame_id:=flight_test_aruco_map", "-p", "offset_timeout:=0.45",
+            "-p", "local_frame:=test_local", "-p", "child_frame:=test_base",
+            "-p", "frame_id:=test_detected", "-p", "offset_frame_id:=test_aruco_map",
             "-p", f"output_topic:={topic}",
         ], start_new_session=True)
         cleanup.callback(stop_component, child)
         sub = node.create_subscription(PoseStamped, topic, estimates.append, reliable)
         cleanup.callback(node.destroy_subscription, sub)
-        vision = node.create_publisher(PoseStamped, "/vpe_publisher/pose", reliable)
-        local = node.create_publisher(PoseStamped, "/mavros/local_position/pose", qos_profile_sensor_data)
-        clock = node.create_publisher(TimesyncStatus, "/mavros/timesync_status", qos_profile_sensor_data)
-        for publisher in (vision, local, clock):
-            cleanup.callback(node.destroy_publisher, publisher)
-        spin_until(node, lambda: sub.get_publisher_count() and local.get_subscription_count()
-                   and clock.get_subscription_count() and state_pub.get_subscription_count() > state_subscribers,
+        vision = node.create_publisher(PoseWithCovarianceStamped, "/vpe_publisher/pose_cov", reliable)
+        cleanup.callback(node.destroy_publisher, vision)
+        tf = TransformBroadcaster(node)
+        spin_until(node, lambda: sub.get_publisher_count() and vision.get_subscription_count() >= 2,
                    "VPE anchor test endpoints did not match")
+        spin_for(node, 0.2)
+        start = node.get_clock().now()
 
-        def heartbeat(connected):
-            state = State(connected=connected, armed=True)
-            state.header.stamp = node.get_clock().now().to_msg()
-            state_pub.publish(state)
+        def observe(seconds, local_x, raw_x, expected_x):
+            stamp = (start + Duration(seconds=seconds)).to_msg()
+            transforms = []
+            if local_x is not None:
+                anchor = TransformStamped()
+                anchor.header.frame_id = "test_local"
+                anchor.child_frame_id = "test_base"
+                anchor.header.stamp = stamp
+                anchor.transform.translation.x = local_x
+                anchor.transform.rotation.w = 1.0
+                transforms.append(anchor)
+            board = TransformStamped()
+            board.header.frame_id = "test_base"
+            board.child_frame_id = "test_detected"
+            board.header.stamp = stamp
+            board.transform.translation.x = -raw_x
+            board.transform.rotation.w = 1.0
+            tf.sendTransform([*transforms, board])
             spin_for(node, 0.06)
-
-        def observe(anchor_x=None, stale=False):
-            stamp = node.get_clock().now() - Duration(seconds=0.04)
-            if anchor_x is not None:
-                for delta in ((-0.08,) if stale else (-0.015, 0.015)):
-                    anchor = PoseStamped()
-                    anchor.header.frame_id = "map"
-                    anchor.header.stamp = (stamp + Duration(seconds=delta)).to_msg()
-                    anchor.pose.position.x = anchor_x + delta
-                    anchor.pose.position.y = 2.0
-                    anchor.pose.position.z = 1.0
-                    anchor.pose.orientation.z = np.sin((0.4 + delta) / 2)
-                    anchor.pose.orientation.w = np.cos((0.4 + delta) / 2)
-                    local.publish(anchor)
-                    spin_for(node, 0.02)
-            board = PoseStamped()
-            board.header.stamp = stamp.to_msg()
-            board.pose.position.x = 0.5
-            board.pose.orientation.w = 1.0
-            vision.publish(board)
-            spin_for(node, 0.06)
-
-        def reacquire(anchor_x):
+            trigger = PoseWithCovarianceStamped()
+            trigger.header.frame_id = "test_camera"
+            trigger.header.stamp = stamp
+            trigger.pose.pose.position.x = 100.0  # Payload must be ignored in TF mode.
+            trigger.pose.pose.orientation.w = 1.0
             count = len(estimates)
-            for _ in range(2):
-                observe(anchor_x)
-            spin_until(node, lambda: len(estimates) > count, "VPE did not align to a fresh anchor")
-            assert len(estimates) == count + 1
-            pose = estimates[-1].pose
-            np.testing.assert_allclose(
-                (pose.position.x, pose.position.y, pose.position.z, pose.orientation.z, pose.orientation.w),
-                (anchor_x, 2.0, 1.0, np.sin(0.2), np.cos(0.2)), atol=1e-6, rtol=0)
+            vision.publish(trigger)
+            if expected_x is None:
+                spin_for(node, 0.15)
+                assert len(estimates) == count, "VPE used an expired offset or a stale anchor"
+                return
+            spin_until(node, lambda: len(estimates) > count, "No VPE for a stamped transform")
+            result = estimates[-1]
+            assert result.header.stamp == stamp and result.header.frame_id == "test_local"
+            np.testing.assert_allclose(result.pose.position.x, expected_x, atol=1e-6, rtol=0)
 
-        heartbeat(True)
-        spin_for(node, 0.13)
-        for _ in range(2):
-            observe(4.0, stale=True)
-        assert not estimates, "VPE aligned to an 80 ms old anchor"
-        reacquire(4.0)
-
-        spin_for(node, 0.5)
-        for _ in range(2):
-            observe()
-        assert len(estimates) == 1, "VPE reused an expired offset"
-        reacquire(4.0)
-
-        for uptime in (90_000_000_000, 1_000_000_000):
-            status = TimesyncStatus(remote_timestamp_ns=uptime)
-            status.header.stamp = node.get_clock().now().to_msg()
-            clock.publish(status)
-            spin_for(node, 0.05)
-        for _ in range(2):
-            observe()
-        assert len(estimates) == 2, "VPE reused a pre-reboot offset"
-        reacquire(7.0)
-
-        heartbeat(False)
-        observe(7.0)
-        assert len(estimates) == 3, "VPE published while disconnected"
-        heartbeat(True)
-        for _ in range(2):
-            observe()
-        assert len(estimates) == 3, "VPE reused a pre-disconnect offset"
-        reacquire(9.0)
+        observe(0.0, None, 1.0, None)
+        observe(0.1, 4.0, 1.0, 4.0)
+        # A heartbeat change must not re-anchor measured vision.
+        state_pub.publish(State(connected=False))
+        observe(0.2, 8.0, 1.5, 4.5)
+        observe(3.2, 9.0, 2.0, 5.0)  # Timeout is strictly greater than 3 s.
+        observe(6.3, None, 2.5, None)
+        observe(6.4, 10.0, 2.5, 10.0)
 
 
 def check_flow_frames(node, reliable):
-    flow = []
-    sub = node.create_subscription(OpticalFlowRad, "/mavros/px4flow/raw/send", flow.append, reliable)
-    images = node.create_publisher(Image, "/main_camera/image_raw", qos_profile_sensor_data)
-    calibration = node.create_publisher(CameraInfo, "/main_camera/camera_info", qos_profile_sensor_data)
-    imu = node.create_publisher(Imu, "/mavros/imu/data", qos_profile_sensor_data)
-    vision = node.create_publisher(PoseStamped, "/mavros/vision_pose/pose", reliable)
-    static_tf = StaticTransformBroadcaster(node)
-    dynamic_tf = TransformBroadcaster(node)
-    transform = TransformStamped()
-    transform.header.frame_id = "base_link"
-    transform.child_frame_id = "main_camera_optical"
-    transform.transform.rotation.x = np.sqrt(0.5)
-    transform.transform.rotation.y = -np.sqrt(0.5)
-    static_tf.sendTransform(transform)
+    flow, shifts, velocities, aliases, overlays = [], [], [], [], []
+    with ExitStack() as cleanup:
+        subscriptions = []
+        for message_type, topic, received, qos in (
+            (OpticalFlowRad, "/mavros/px4flow/raw/send", flow, reliable),
+            (Vector3Stamped, "/optical_flow/shift", shifts, qos_profile_sensor_data),
+            (TwistStamped, "/optical_flow/angular_velocity", velocities, qos_profile_sensor_data),
+            (TwistStamped, "/optical_flow/velocity", aliases, qos_profile_sensor_data),
+            (Image, "/optical_flow/debug", overlays, qos_profile_sensor_data),
+        ):
+            sub = node.create_subscription(message_type, topic, received.append, qos)
+            subscriptions.append(sub)
+            cleanup.callback(node.destroy_subscription, sub)
+        images = node.create_publisher(Image, "/main_camera/image_raw", qos_profile_sensor_data)
+        calibration = node.create_publisher(CameraInfo, "/main_camera/camera_info", qos_profile_sensor_data)
+        vision = node.create_publisher(PoseStamped, "/mavros/vision_pose/pose", reliable)
+        static_tf = StaticTransformBroadcaster(node)
+        dynamic_tf = TransformBroadcaster(node)
+        transform = TransformStamped()
+        transform.header.frame_id = "base_link"
+        transform.child_frame_id = "main_camera_optical"
+        transform.transform.rotation.x = np.sqrt(0.5)
+        transform.transform.rotation.y = -np.sqrt(0.5)
+        transform.transform.rotation.w = 0.0  # Jazzy defaults to the identity quaternion.
+        static_tf.sendTransform(transform)
 
-    inputs = (images, calibration, imu)
-    def inputs_matched():
-        return all(
-            pub.get_subscription_count() and any(
+        for pub in (images, calibration, vision):
+            cleanup.callback(node.destroy_publisher, pub)
+            spin_until(node, lambda: pub.get_subscription_count() and any(
                 endpoint.node_name == "optical_flow"
                 for endpoint in node.get_subscriptions_info_by_topic(pub.topic_name)
-            )
-            for pub in inputs
-        )
+            ), f"Optical flow did not match {pub.topic_name}")
+            check_publisher_qos(node, pub)
+        spin_until(node, lambda: all(sub.get_publisher_count() for sub in subscriptions),
+                   "Optical Flow publishers did not match")
 
-    spin_until(node, inputs_matched, "Optical Flow sensor endpoints did not match")
-    for pub in inputs:
-        check_publisher_qos(node, pub)
-    info = CameraInfo(width=160, height=160)
-    info.header.frame_id = transform.child_frame_id
-    info.k = [150., 0., 80., 0., 150., 80., 0., 0., 1.]
-    calibration.publish(info)
-    spin_for(node, 0.1)
+        info = CameraInfo(width=160, height=160)
+        info.k = [150., 0., 80., 0., 155., 80., 0., 0., 1.]
+        textured = np.random.default_rng(17).integers(0, 256, (160, 160), dtype=np.uint8)
+        shifted = np.roll(textured, shift=(3, 5), axis=(0, 1))
+        start = node.get_clock().now() + Duration(seconds=1.0)
 
-    textured = np.random.default_rng(17).integers(0, 256, (160, 160), dtype=np.uint8)
-
-    def frame_pair(first, second, offsets, body_delta=None):
-        start = node.get_clock().now() - Duration(seconds=0.075)
-        if body_delta is not None:
-            initial = TransformStamped()
-            initial.header.frame_id = "map"
-            initial.header.stamp = start.to_msg()
-            initial.child_frame_id = "base_link"
-            initial.transform.rotation.w = 1.0
-            final = TransformStamped()
-            final.header.frame_id = "map"
-            final.header.stamp = (start + Duration(seconds=0.07)).to_msg()
-            final.child_frame_id = "base_link"
-            rotation = final.transform.rotation
-            rotation.x, rotation.y, rotation.z = body_delta
-            rotation.w = np.sqrt(1.0 - np.dot(body_delta, body_delta))
-            dynamic_tf.sendTransform([initial, final])
-            estimate = PoseStamped()
-            estimate.header.stamp = start.to_msg()
-            estimate.pose.position.x = 1.0
-            estimate.pose.orientation.w = 1.0
-            vision.publish(estimate)
-            spin_for(node, 0.05)
-        for offset in offsets:
-            sample = Imu()
-            sample.header.frame_id = "base_link"
-            sample.header.stamp = (start + Duration(seconds=offset)).to_msg()
-            sample.angular_velocity.x = 0.2
-            imu.publish(sample)
-            spin_for(node, 0.01)
-        for offset, pixels in ((0.0, first), (0.07, second)):
+        def frame(offset_us, pixels):
             image = Image(width=160, height=160, encoding="mono8", step=160, data=pixels.tobytes())
             image.header.frame_id = transform.child_frame_id
-            image.header.stamp = (start + Duration(seconds=offset)).to_msg()
+            image.header.stamp = (start + Duration(nanoseconds=offset_us * 1000)).to_msg()
+            info.header = image.header
+            calibration.publish(info)
             images.publish(image)
-            spin_for(node, 0.08)
-        spin_for(node, 0.12)
+            spin_for(node, 0.06)
+            return image.header.stamp
 
-    blank = np.full_like(textured, 128)
-    frame_pair(blank, blank, (0.0, 0.035, 0.07))
-    assert not flow, "Uniform images generated a flight flow estimate"
-    frame_pair(textured, textured, (0.0, 0.07))
-    assert not flow, "An interior IMU gap generated a flight flow estimate"
-    frame_pair(textured, np.roll(textured, 2, axis=0), (0.0, 0.035, 0.07))
-    assert flow, "Textured frames with fresh IMU generated no flow"
-    assert flow[-1].integration_time_us == 70000
-    np.testing.assert_allclose(flow[-1].integrated_xgyro, 0.014, atol=1e-5, rtol=0)
-    flow.clear()
-    delta = np.array((0.006, -0.008, 0.0045))
-    frame_pair(textured, textured, (), delta)
-    assert flow, "Stamped TF fallback sent no flow with IMU gaps and a recent vision pose"
-    assert flow[-1].integration_time_us == 70000
-    np.testing.assert_allclose(
-        (flow[-1].integrated_xgyro, flow[-1].integrated_ygyro, flow[-1].integrated_zgyro),
-        2.0 * delta, atol=1e-5, rtol=0)
-    for pub in (images, calibration, imu, vision):
-        node.destroy_publisher(pub)
-    node.destroy_subscription(sub)
+        def wait_for_pair(count):
+            spin_until(node, lambda: min(map(len, (flow, shifts, velocities, aliases, overlays))) >= count,
+                       "Incomplete optical flow output for a valid pair")
+            assert len(flow) == count
+
+        # The reference suppresses flow for 100 ms after every VPE, including force-init.
+        zero = PoseStamped()
+        zero.header.stamp = start.to_msg()
+        zero.pose.orientation.w = 1.0
+        vision.publish(zero)
+        spin_for(node, 0.08)
+        frame(10_000, textured)
+        frame(60_000, shifted)
+        frame(100_000, textured)
+        assert not flow, "Flow was not suppressed for a recent VPE"
+        stamp = frame(133_307, shifted)
+        wait_for_pair(1)
+        sample = flow[-1]
+        assert sample.header.stamp == stamp and sample.integration_time_us == 33307
+        assert (sample.distance, sample.time_delta_distance_us, sample.temperature) == (-1.0, 0, 0)
+        assert np.isnan([sample.integrated_xgyro, sample.integrated_ygyro, sample.integrated_zgyro]).all()
+        before = textured[16:-16, 16:-16].astype(np.float32)
+        after = shifted[16:-16, 16:-16].astype(np.float32)
+        shift, response = cv2.phaseCorrelate(before, after, cv2.createHanningWindow((128, 128), cv2.CV_32F))
+        np.testing.assert_allclose((shifts[-1].vector.x, shifts[-1].vector.y), shift, atol=1e-4)
+        assert sample.quality == int(response * 255) % 256
+        expected = np.array([np.arctan2(shift[0], 150.), -np.arctan2(shift[1], 155.)])
+        np.testing.assert_allclose((sample.integrated_x, sample.integrated_y), expected, atol=1e-6)
+        velocity = velocities[-1].twist.angular
+        np.testing.assert_allclose((velocity.x, velocity.y), expected / 0.033307, atol=1e-5)
+        assert aliases[-1] == velocities[-1]
+        assert overlays[-1].header.stamp == stamp and overlays[-1].encoding == "mono8"
+        assert (overlays[-1].width, overlays[-1].height) == (128, 128)
+
+        delta = np.array((0.006, -0.008, 0.0045))
+        initial = TransformStamped()
+        initial.header.frame_id = "map"
+        initial.child_frame_id = "base_link"
+        initial.header.stamp = (start + Duration(nanoseconds=400_000_000)).to_msg()
+        initial.transform.rotation.w = 1.0
+        final = TransformStamped()
+        final.header.frame_id = "map"
+        final.child_frame_id = "base_link"
+        final.header.stamp = (start + Duration(nanoseconds=470_000_000)).to_msg()
+        rotation = final.transform.rotation
+        rotation.x, rotation.y, rotation.z = delta
+        rotation.w = np.sqrt(1.0 - np.dot(delta, delta))
+        dynamic_tf.sendTransform([initial, final])
+        spin_for(node, 0.08)
+        frame(400_000, textured)
+        assert len(flow) == 1, "Flow crossed an image gap exceeding 100 ms"
+        frame(470_000, textured)
+        wait_for_pair(2)
+        assert flow[-1].integration_time_us == 70000
+        np.testing.assert_allclose(
+            (flow[-1].integrated_xgyro, flow[-1].integrated_ygyro, flow[-1].integrated_zgyro),
+            2.0 * delta, atol=1e-5, rtol=0)
+
+
+def check_camera_splitter(node):
+    fast, infos, hd = [], [], []
+    base = "/flight_test/splitter"
+    with ExitStack() as cleanup:
+        child = subprocess.Popen([
+            "ros2", "component", "standalone", "clover_core", "clover_core::CameraSplitterNode",
+            "-p", f"input_image_topic:={base}/input", "-p", f"input_camera_info_topic:={base}/info",
+            "-p", f"output_image_topic:={base}/fast", "-p", f"output_camera_info_topic:={base}/scaled",
+            "-p", f"throttled_image_topic:={base}/hd", "-p", "output_fps:=40.0",
+        ], start_new_session=True)
+        cleanup.callback(stop_component, child)
+        images = node.create_publisher(Image, f"{base}/input", qos_profile_sensor_data)
+        calibration = node.create_publisher(CameraInfo, f"{base}/info", qos_profile_sensor_data)
+        for pub in (images, calibration):
+            cleanup.callback(node.destroy_publisher, pub)
+            spin_until(node, pub.get_subscription_count, "Camera splitter subscriber not found")
+        for kind, suffix, target in ((Image, "fast", fast), (CameraInfo, "scaled", infos), (Image, "hd", hd)):
+            sub = node.create_subscription(kind, f"{base}/{suffix}", target.append, qos_profile_sensor_data)
+            cleanup.callback(node.destroy_subscription, sub)
+            spin_until(node, sub.get_publisher_count, "Camera splitter publisher not found")
+        info = CameraInfo(width=640, height=480, distortion_model="plumb_bob")
+        info.k = [330., 0., 320., 0., 334., 240., 0., 0., 1.]
+        info.p = [330., 0., 324., 0., 0., 334., 220., 0., 0., 0., 1., 0.]
+        info.d = [0.2, -0.1, 0., 0., 0., 0.5, 0., 0.]
+        image = Image(width=640, height=480, encoding="mono8", step=640, data=bytes(640 * 480))
+        image.header.frame_id = "splitter_camera"
+        start = node.get_clock().now()
+        spin_for(node, 0.15)
+        for index in range(9):
+            image.header.stamp = (start + Duration(nanoseconds=index * 25_000_000)).to_msg()
+            info.header = image.header
+            if index % 2:
+                images.publish(image)
+                spin_for(node, 0.03)
+                assert len(fast) == len(infos) == index, "Splitter reused a stale calibration"
+                calibration.publish(info)
+            else:
+                calibration.publish(info)
+                spin_for(node, 0.01)
+                images.publish(image)
+            spin_until(node, lambda: len(fast) == len(infos) == index + 1,
+                       "Frame lost to callback-time throttling")
+            assert fast[-1].header == infos[-1].header == image.header
+            assert (fast[-1].width, fast[-1].height) == (320, 240)
+            np.testing.assert_array_equal(infos[-1].k, [165., 0., 160., 0., 167., 120., 0., 0., 1.])
+            np.testing.assert_array_equal(infos[-1].p, [165., 0., 162., 0., 0., 167., 110., 0., 0., 0., 1., 0.])
+            assert infos[-1].d == info.d
+        spin_until(node, lambda: len(hd) == 2, "Throttled stream did not preserve the 5 Hz cadence")
+        assert hd[0].header == fast[0].header and hd[1].header == fast[-1].header
+        assert (hd[-1].width, hd[-1].height) == (640, 480)
 
 
 def check_offboard_stop(node, state_pub, reliable):
+    from clover_msgs.msg import NavTarget, State as OffboardState
+    from clover_msgs.srv import (GetTelemetry, Navigate, NavigateGlobal, SetAltitude,
+                                 SetAttitude, SetRates, SetYaw, SetYawRate)
+    from mavros_msgs.msg import Thrust
+    from sensor_msgs.msg import NavSatFix
+    from std_srvs.srv import Trigger
+
     received = []
     sub = node.create_subscription(PositionTarget, "/mavros/setpoint_raw/local", received.append, reliable)
     clock = node.create_publisher(Clock, "/clock", qos_profile_sensor_data)
     client = node.create_client(SetVelocity, "/set_velocity")
     assert client.wait_for_service(timeout_sec=5.0)
-    spin_until(node, clock.get_subscription_count, "Offboard ROS clock endpoint did not match")
+    spin_until(node, lambda: clock.get_subscription_count() and any(
+        endpoint.node_name == "simple_offboard" for endpoint in node.get_subscriptions_info_by_topic("/clock")
+    ), "Offboard ROS clock endpoint did not match")
 
     def publish_clock(seconds):
         message = Clock()
@@ -423,9 +526,9 @@ def check_offboard_stop(node, state_pub, reliable):
 
     publish_clock(1000)
     spin_for(node, 0.1)
-    for terminal_mode in ("POSCTL", None):
+    for now, terminal_mode in ((1000, "POSCTL"), (1010, None)):
         state = State(connected=True, armed=True, mode="OFFBOARD")
-        state.header.stamp = node.get_clock().now().to_msg()
+        state.header.stamp.sec = now
         state_pub.publish(state)
         spin_for(node, 0.1)
         request = SetVelocity.Request(vx=0.25, vy=0.0, vz=0.0, yaw=0.0, frame_id="map")
@@ -433,18 +536,32 @@ def check_offboard_stop(node, state_pub, reliable):
         spin_until(node, future.done, "set_velocity did not respond")
         assert future.result().success, future.result().message
         spin_until(node, lambda: bool(received), "No OFFBOARD setpoint")
+        raw = received[-1]
+        assert raw.coordinate_frame == PositionTarget.FRAME_LOCAL_NED
+        assert raw.type_mask == (PositionTarget.IGNORE_PX | PositionTarget.IGNORE_PY |
+                                 PositionTarget.IGNORE_PZ | PositionTarget.IGNORE_AFX |
+                                 PositionTarget.IGNORE_AFY | PositionTarget.IGNORE_AFZ |
+                                 PositionTarget.IGNORE_YAW_RATE)
+        assert (raw.velocity.x, raw.velocity.y, raw.velocity.z) == (0.25, 0.0, 0.0)
         if terminal_mode:
             publish_clock(1010)
             spin_until(node, lambda: received[-1].header.stamp.sec == 1010,
                        "A ROS clock jump stopped setpoints despite a fresh FCU heartbeat")
             state.mode = terminal_mode
-            state.header.stamp = node.get_clock().now().to_msg()
+            state.header.stamp.sec = 1010
             state_pub.publish(state)
         spin_for(node, 0.7)
         count = len(received)
         spin_for(node, 0.2)
         assert len(received) == count, "Setpoints continued after pilot takeover or heartbeat loss"
         received.clear()
+
+    state.header.stamp.sec = 1009
+    state_pub.publish(state)
+    spin_for(node, 0.1)
+    future = client.call_async(request)
+    spin_until(node, future.done, "Stale-state request did not return")
+    assert not future.result().success and future.result().message.startswith("State timeout")
     node.destroy_client(client)
 
     targets = []
@@ -452,13 +569,15 @@ def check_offboard_stop(node, state_pub, reliable):
     def receive_tf(message):
         targets.extend(t for t in message.transforms if t.child_frame_id == "navigate_target")
 
-    target_sub = node.create_subscription(TFMessage, "/tf", receive_tf, reliable)
+    latched = QoSProfile(depth=10, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+    target_sub = node.create_subscription(TFMessage, "/tf_static", receive_tf, latched)
     position_client = node.create_client(SetPosition, "/set_position")
     assert position_client.wait_for_service(timeout_sec=5.0)
     for stamp, x in ((1020, 1.0), (1020, 2.0), (1015, 3.0)):
         publish_clock(stamp)
         spin_for(node, 0.1)
-        state_pub.publish(State(connected=True, armed=True, mode="OFFBOARD"))
+        state.header.stamp.sec = stamp
+        state_pub.publish(state)
         spin_for(node, 0.1)
         request = SetPosition.Request(x=x, y=0.0, z=1.0, yaw=0.0, frame_id="map")
         future = position_client.call_async(request)
@@ -470,6 +589,140 @@ def check_offboard_stop(node, state_pub, reliable):
 
     node.destroy_client(position_client)
     node.destroy_subscription(target_sub)
+
+    # Mirror v0.24's service tests with a simulated FCU and clock. No arming
+    # or mode-switch service is used in this graph.
+    with ExitStack() as cleanup:
+        def watch(msg_type, topic, qos=reliable):
+            messages = []
+            subscription = node.create_subscription(msg_type, topic, messages.append, qos)
+            cleanup.callback(node.destroy_subscription, subscription)
+            spin_until(node, subscription.get_publisher_count, f"No publisher on {topic}")
+            return messages
+
+        def sensor(msg_type, topic):
+            pub = node.create_publisher(msg_type, topic, qos_profile_sensor_data)
+            cleanup.callback(node.destroy_publisher, pub)
+            spin_until(node, lambda: pub.get_subscription_count() and any(
+                endpoint.node_name == "simple_offboard" for endpoint in node.get_subscriptions_info_by_topic(topic)
+            ), f"No offboard subscriber on {topic}")
+            return pub
+
+        def call(service_type, topic, *, success=True, **kwargs):
+            service = node.create_client(service_type, topic)
+            try:
+                assert service.wait_for_service(timeout_sec=5.0), topic
+                result = service.call_async(service_type.Request(**kwargs))
+                spin_until(node, result.done, f"{topic} timed out")
+                response = result.result()
+                if hasattr(response, "success"):
+                    assert response.success == success, (topic, response.message)
+                spin_for(node, 0.05)
+                return response
+            finally:
+                node.destroy_client(service)
+
+        goals = watch(NavTarget, "/simple_offboard/target", latched)
+        modes = watch(OffboardState, "/simple_offboard/state", latched)
+        poses = watch(PoseStamped, "/mavros/setpoint_position/local")
+        attitudes = watch(PoseStamped, "/mavros/setpoint_attitude/attitude")
+        thrusts = watch(Thrust, "/mavros/setpoint_attitude/thrust")
+        rates = watch(AttitudeTarget, "/mavros/setpoint_raw/attitude")
+        transforms = watch(TFMessage, "/tf_static", latched)
+        local = sensor(PoseStamped, "/mavros/local_position/pose")
+        velocity = sensor(TwistStamped, "/mavros/local_position/velocity_body")
+        ranges = sensor(Range, "/rangefinder/range")
+        gps = sensor(NavSatFix, "/mavros/global_position/global")
+        publish_clock(1040)
+        state.header.stamp.sec = 1040
+        state_pub.publish(state)
+        heartbeat = node.create_timer(0.1, lambda: state_pub.publish(state))
+        cleanup.callback(node.destroy_timer, heartbeat)
+        spin_for(node, 0.1)
+        pose = PoseStamped()
+        pose.header.frame_id = "map"
+        pose.header.stamp.sec = 1040
+        pose.pose.position.x, pose.pose.position.y, pose.pose.position.z = 1.0, 2.0, 3.0
+        pose.pose.orientation.z = pose.pose.orientation.w = 0.5**0.5
+        local.publish(pose)
+        spin_for(node, 0.1)
+        measurement = Range(range=1.25, max_range=4.0)
+        measurement.header.stamp.sec = 1040
+        measurement.header.frame_id = "rangefinder"
+        ranges.publish(measurement)
+        spin_until(node, lambda: any(
+            tf.child_frame_id == "terrain" and tf.transform.translation.z == 1.75
+            for message in transforms for tf in message.transforms), "Missing body.z - range terrain")
+
+        # A newer transform exists. Telemetry must use the requested time for
+        # pose and the measurement time for body-frame velocity.
+        broadcaster = node.create_publisher(TFMessage, "/tf", reliable)
+        cleanup.callback(node.destroy_publisher, broadcaster)
+        spin_until(node, lambda: broadcaster.get_subscription_count() and any(
+            endpoint.node_name == "simple_offboard" for endpoint in node.get_subscriptions_info_by_topic("/tf")
+        ), "Missing offboard TF listener")
+        first = TransformStamped()
+        first.header = pose.header
+        first.child_frame_id = "offboard_test_base"
+        first.transform.translation.x = 1.0
+        first.transform.rotation.w = 1.0
+        second = TransformStamped()
+        second.header.frame_id = "map"
+        second.header.stamp.sec = 1041
+        second.child_frame_id = "offboard_test_base"
+        second.transform.translation.x = 2.0
+        second.transform.rotation = pose.pose.orientation
+        broadcaster.publish(TFMessage(transforms=[first, second]))
+        body_velocity = TwistStamped()
+        body_velocity.header.frame_id = "offboard_test_base"
+        body_velocity.header.stamp.sec = 1041
+        body_velocity.twist.linear.x = 0.5
+        velocity.publish(body_velocity)
+        fix = NavSatFix(latitude=45.0, longitude=0.0)
+        fix.header.stamp.sec = 1040
+        gps.publish(fix)
+        spin_for(node, 0.1)
+        telemetry = call(GetTelemetry, "/get_telemetry")
+        np.testing.assert_allclose((telemetry.x, telemetry.vx, telemetry.vy), (1.0, 0.0, 0.5), atol=1e-6)
+        call(Navigate, "/navigate", x=2.0, y=0.0, z=0.0, yaw=0.0, frame_id="body", speed=1.0)
+        assert modes[-1].mode == OffboardState.MODE_NAVIGATE
+        assert modes[-1].xy_frame_id == "map"
+        np.testing.assert_allclose((modes[-1].x, modes[-1].y, modes[-1].z, modes[-1].yaw),
+                                   (1.0, 4.0, 3.0, np.pi / 2), atol=1e-6)
+        state.header.stamp.sec = 1041
+        state_pub.publish(state)
+        publish_clock(1041)
+        spin_until(node, lambda: poses and poses[-1].header.stamp.sec == 1041, "Missing interpolated position")
+        np.testing.assert_allclose(poses[-1].pose.position.y, 3.0, atol=1e-6)
+        call(SetPosition, "/set_position", x=np.nan, y=np.nan, z=2.0, yaw=np.nan)
+        np.testing.assert_allclose((modes[-1].x, modes[-1].y, modes[-1].z, modes[-1].yaw),
+                                   (1.0, 4.0, 2.0, np.pi / 2), atol=1e-6)
+        call(SetAltitude, "/set_altitude", z=1.0, frame_id="terrain")
+        assert (modes[-1].xy_frame_id, modes[-1].z_frame_id) == ("map", "terrain")
+        np.testing.assert_allclose(poses[-1].pose.position.z, 2.75, atol=1e-6)
+        call(SetYawRate, "/set_yaw_rate", yaw_rate=0.25)
+        assert received[-1].yaw_rate == 0.25 and received[-1].type_mask & PositionTarget.IGNORE_YAW
+        call(SetYaw, "/set_yaw", yaw=np.nan)
+        np.testing.assert_allclose(modes[-1].yaw, np.pi / 2, atol=1e-6)
+        local.publish(pose)
+        spin_for(node, 0.05)
+        call(NavigateGlobal, "/navigate_global", lat=45.0, lon=0.01, z=3.0, yaw=0.0, speed=0.0)
+        # Equal latitudes in the northern hemisphere distinguish azi2 from azi1.
+        assert modes[-1].x > 700 and modes[-1].y < 0 and modes[-1].speed == 0.5
+        assert goals[-1].active
+        call(SetAttitude, "/set_attitude", roll=0.1, pitch=0.2, yaw=0.3, thrust=0.5)
+        quaternion = attitudes[-1].pose.orientation
+        np.testing.assert_allclose((quaternion.x, quaternion.y, quaternion.z, quaternion.w),
+                                   (0.0342708, 0.10602051, 0.14357218, 0.98334744), atol=1e-6)
+        assert thrusts[-1].thrust == 0.5 and not goals[-1].active
+        call(SetYawRate, "/set_yaw_rate", yaw_rate=0.1, success=False)
+        call(SetRates, "/set_rates", roll_rate=0.3, pitch_rate=0.2, yaw_rate=0.1, thrust=0.4)
+        assert rates[-1].type_mask == AttitudeTarget.IGNORE_ATTITUDE
+        body = rates[-1].body_rate
+        np.testing.assert_allclose((body.x, body.y, body.z, rates[-1].thrust), (0.3, 0.2, 0.1, 0.4))
+        call(Trigger, "/simple_offboard/release")
+        assert modes[-1].mode == OffboardState.MODE_NONE
+
     node.destroy_publisher(clock)
     node.destroy_subscription(sub)
 
@@ -481,6 +734,14 @@ def main():
     args = parser.parse_args()
     share = Path(get_package_share_directory("clover_bringup"))
     map_path = share / "maps/map.txt"
+    # Keep synthetic state and commands out of the running Clover graph.
+    # The test process and every subprocess use the same local-only DDS domain.
+    test_domain = 40 + os.getpid() % 60
+    if str(test_domain) == os.environ.get("ROS_DOMAIN_ID"):
+        test_domain += 1
+    os.environ["ROS_DOMAIN_ID"] = str(test_domain)
+    os.environ["RMW_IMPLEMENTATION"] = "rmw_cyclonedds_cpp"
+    os.environ["CYCLONEDDS_URI"] = (share / "config/cyclonedds.xml").as_uri()
     rclpy.init()
     node = rclpy.create_node("clover_graph_test")
     image = []
@@ -494,7 +755,7 @@ def main():
         ["aruco_pose", "aruco_pose::ArucoMapNode", "-p", f"map:={map_path}",
          "-e", "use_intra_process_comms:=true"],
         ["clover_core", "clover_core::OpticalFlowNode", "-p", "calc_flow_gyro:=true",
-         "-p", "allow_tf_gyro_fallback:=true", "-p", "disable_on_vpe:=false"],
+         "-p", "disable_on_vpe:=true"],
         ["clover_core", "clover_core::VpePublisherNode",
          "-p", f"output_topic:={vision_pose}", "-p", f"output_cov_topic:={vision_cov}"],
     ]
@@ -513,7 +774,13 @@ def main():
                 peer_port = peer.getsockname()[1]
                 config = Path(cleanup.enter_context(TemporaryDirectory())) / "graph.yaml"
                 mavros = yaml.safe_load((share / "config/clover.yaml").read_text(encoding="utf-8"))["mavros"]
-                mavros["fcu_url"] = f"udp://127.0.0.1:14550@127.0.0.1:{peer_port}"
+                # libmavconn rejects port 0. Have the OS choose unused ports
+                # before the launch, keeping both endpoints on loopback.
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as fcu, socket.socket() as gcs:
+                    fcu.bind(("127.0.0.1", 0))
+                    gcs.bind(("127.0.0.1", 0))
+                    mavros["fcu_url"] = f"udp://127.0.0.1:{fcu.getsockname()[1]}@127.0.0.1:{peer_port}"
+                    mavros["gcs_url"] = f"tcp-l://127.0.0.1:{gcs.getsockname()[1]}"
                 config.write_text(yaml.safe_dump({
                     "features": {"camera": False, "mavros": True, "web": True, "aruco_vpe": False},
                     "mavros": mavros,
@@ -523,6 +790,7 @@ def main():
                                  f"config_file:={config}"])
             else:
                 commands.append(["ros2", "run", "clover_core", "simple_offboard", "--ros-args",
+                                 "-p", "terrain_frame_mode:=range", "-p", "fcu_frame:=offboard_test_base",
                                  "-p", "state_timeout:=0.5", "-p", "use_sim_time:=true"])
             children = []
             for command in commands:
@@ -550,8 +818,9 @@ def main():
                     assert time.monotonic() < deadline, node.get_topic_names_and_types()
                     assert all(child.poll() is None for child in children), "ROS graph process exited"
                     rclpy.spin_once(node, timeout_sec=0.1)
-                check_mavros_parameters(node)
+                check_mavros_parameters(node, mavros["fcu_url"], mavros["gcs_url"])
                 check_mavros_flow(node, peer, reliable)
+                check_mavros_setpoints(node, peer, reliable)
                 range_pub = node.create_publisher(Range, range_topic, qos_profile_sensor_data)
                 try:
                     spin_until(node, range_pub.get_subscription_count, "Rangefinder endpoint did not match MAVROS")
@@ -600,19 +869,14 @@ def main():
                 rclpy.spin_once(node, timeout_sec=0.1)
             sample = PoseStamped()
             sample.pose.position.x = 0.5
-            sample.pose.orientation.w = 2.0
-            for offset in (-1.0, 5.0):
-                sample.header.stamp = (node.get_clock().now() + Duration(seconds=offset)).to_msg()
-                estimate_input.publish(sample)
-                quiet_until = time.monotonic() + 0.2
-                while time.monotonic() < quiet_until:
-                    rclpy.spin_once(node, timeout_sec=0.05)
-                    assert not estimates, f"VPE accepted a stamp offset by {offset} s"
+            sample.pose.orientation.w = 1.0
             if args.mavros:
                 sample.header.stamp = node.get_clock().now().to_msg()
                 estimate_input.publish(sample)
                 spin_until(node, lambda: bool(estimates), "No vision pose received")
             else:
+                # This branch publishes simulated FCU state. Never mix it with another FCU.
+                assert node.count_publishers("/mavros/state") == 0
                 state_pub = node.create_publisher(State, "/mavros/state", reliable)
                 spin_until(node, lambda: state_pub.get_subscription_count() >= 2,
                            "VPE and offboard state endpoints did not match")
@@ -623,35 +887,24 @@ def main():
             assert pose.position.x == 0.5 and pose.orientation.w == 1.0
             if args.pose_cov:
                 covariance = np.asarray(output.pose.covariance).reshape(6, 6)
-                np.testing.assert_array_equal(covariance, np.diag([0.005, 0.005, 0.01, 0.01, 0.01, 0.01]))
+                np.testing.assert_array_equal(covariance, np.zeros((6, 6)))
             if args.mavros:
                 _, x, y, z, roll, pitch, yaw = read_mavlink(
                     peer, 102, "<Q6f", time.monotonic() + 5.0)
                 np.testing.assert_allclose((x, y, z, roll, pitch, yaw),
                                            (0.0, 0.5, 0.0, 0.0, 0.0, np.pi / 2), atol=1e-6, rtol=0)
 
-            # A repeated short position jump and a pure 180-degree yaw outlier must
-            # leave the last accepted pose unchanged.
-            for x, z, w in [(5.0, 0.0, 1.0)] * 4 + [(0.5, 1.0, 0.0)] * 4:
-                sample.pose.position.x = x
-                sample.pose.orientation.z = z
-                sample.pose.orientation.w = w
-                sample.header.stamp = node.get_clock().now().to_msg()
-                estimate_input.publish(sample)
-                quiet_until = time.monotonic() + 0.04
-                while time.monotonic() < quiet_until:
-                    rclpy.spin_once(node, timeout_sec=0.01)
-                    assert len(estimates) == 1, "VPE accepted a jump without local confirmation"
-            sample.pose.orientation.z = 0.0
-            sample.pose.orientation.w = 1.0
+            # A direct pose input preserves the supplied yaw, capture stamp and translation.
+            sample.pose.position.x = 5.0
+            sample.pose.orientation.z = 1.0
+            sample.pose.orientation.w = 0.0
             sample.header.stamp = node.get_clock().now().to_msg()
             estimate_input.publish(sample)
-            deadline = time.monotonic() + 2.0
-            while len(estimates) < 2:
-                assert time.monotonic() < deadline, "VPE did not recover after the outliers"
-                rclpy.spin_once(node, timeout_sec=0.1)
-            assert estimates[-1].header.stamp == sample.header.stamp
+            spin_until(node, lambda: estimates[-1].header.stamp == sample.header.stamp, "No direct VPE")
+            output = estimates[-1].pose.pose if args.pose_cov else estimates[-1].pose
+            assert output == sample.pose
             if not args.mavros:
+                check_camera_splitter(node)
                 check_flow_frames(node, reliable)
                 check_offboard_stop(node, state_pub, reliable)
                 check_force_init_stops(node, state_pub, reliable)

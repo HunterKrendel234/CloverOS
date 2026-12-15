@@ -104,16 +104,15 @@ class VL53L1XNode(Node):
         topic = str(self.declare_parameter("topic", "/rangefinder/range").value)
         self._budget_ms = int(self.declare_parameter("timing_budget_ms", 100).value)
         self._min_signal = float(self.declare_parameter("min_signal", 0.4).value)
-        self._pass_statuses = set(self.declare_parameter("pass_statuses", [0, 6, 11]).value)
+        self._pass_statuses = set(self.declare_parameter("pass_statuses", [0, 6, 7, 11]).value)
         self._min_range = float(self.declare_parameter("min_range", 0.0).value)
-        self._min_valid_range = max(self._min_range, 0.05)
         self._max_range = float(self.declare_parameter("max_range", 4.0).value)
         self._fov = float(self.declare_parameter("field_of_view", 0.471239).value)
         if not 20 <= self._budget_ms <= 1000:
             raise ValueError("timing_budget_ms must be between 20 and 1000")
         if not 0.0 <= self._min_signal < 65536.0:
             raise ValueError("min_signal must be a nonnegative ST 16.16 value")
-        if not 0.0 <= self._min_range <= self._min_valid_range < self._max_range <= 655.35:
+        if not 0.0 <= self._min_range < self._max_range <= 655.35:
             raise ValueError("range limits must fit in the MAVLink centimetre fields")
         if not 0.0 < self._fov <= math.pi:
             raise ValueError("field_of_view must be positive and no greater than pi")
@@ -230,17 +229,21 @@ class VL53L1XNode(Node):
             self._close_sensor()
 
     def _queue_sample(self, sampled_at: float, distance: float, range_status: int) -> None:
-        # Only wrap-checked valid or explicitly near-clipped results confirm ground.
-        on_ground = range_status in {0, 3} and 0.0 < distance < min(self._min_valid_range, 0.05)
-        flight_valid = (range_status != 7 and range_status in self._pass_statuses and
-                        self._min_valid_range <= distance <= self._max_range)
+        # The auxiliary autocalib channel must never divert a Clover range sample.
+        on_ground = range_status in {0, 3} and 0.0 < distance < 0.05
+        flight_valid = range_status in self._pass_statuses and self._min_range <= distance <= self._max_range
+        if not flight_valid and not self._stop.is_set() and rclpy.ok():
+            self.get_logger().warning(
+                f"VL53L1X excluded from flight range (status {range_status}, {distance:.3f} m)",
+                throttle_duration_sec=5.0,
+            )
         if not (flight_valid or on_ground):
             return
         with self._sample_lock:
             if self._stop.is_set() or not rclpy.ok():
                 return
             stamp = self.get_clock().now().to_msg()
-            self._pending_sample = (sampled_at, distance, stamp, on_ground)
+            self._pending_sample = (sampled_at, distance, stamp, flight_valid, on_ground, range_status)
             try:
                 self._sample_ready.trigger()
             except rclpy_implementation.RCLError:
@@ -252,7 +255,7 @@ class VL53L1XNode(Node):
             sample, self._pending_sample = self._pending_sample, None
         if sample is None or not rclpy.ok():
             return
-        sampled_at, distance, stamp, on_ground = sample
+        sampled_at, distance, stamp, flight_valid, on_ground, range_status = sample
         max_age = self._measurement_period_ms / 1000.0 + 0.01  # One polling interval.
         if time.monotonic() - sampled_at > max_age:
             return
@@ -261,11 +264,22 @@ class VL53L1XNode(Node):
         message.header.frame_id = self._frame_id
         message.radiation_type = Range.INFRARED
         message.field_of_view = self._fov
-        message.min_range = 0.0 if on_ground else self._min_range
-        message.max_range = 0.05 if on_ground else self._max_range
+        message.min_range = self._min_range
+        message.max_range = self._max_range
         message.range = distance
         try:
-            (self._ground_publisher if on_ground else self._publisher).publish(message)
+            if flight_valid:
+                if range_status == 7:
+                    self.get_logger().warning(
+                        f"VL53L1X wrap-target status 7 allowed by pass_statuses ({distance:.3f} m)",
+                        throttle_duration_sec=5.0,
+                    )
+                self._publisher.publish(message)
+            if on_ground:
+                self._ground_publisher.publish(Range(
+                    header=message.header, radiation_type=Range.INFRARED,
+                    field_of_view=self._fov, min_range=0.0, max_range=0.05, range=distance,
+                ))
         except rclpy_implementation.RCLError:
             if rclpy.ok():
                 raise

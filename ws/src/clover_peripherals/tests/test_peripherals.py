@@ -16,7 +16,7 @@ from unittest.mock import Mock, patch
 import rclpy
 from clover_msgs.msg import LedState
 from clover_msgs.srv import SetLEDEffect
-from mavros_msgs.msg import RCIn, State, StatusText
+from mavros_msgs.msg import RCIn, State, StatusEvent, StatusText
 from mavros_msgs.srv import CommandLong
 from rclpy.impl.implementation_singleton import rclpy_implementation
 from sensor_msgs.msg import BatteryState, Imu, Range
@@ -567,9 +567,9 @@ class PeripheralTests(unittest.TestCase):
         node = self._rangefinder_node()
         node._queue_sample(time.monotonic(), 1.2, 0)
         node._publish_sample()
-        node._pass_statuses.add(7)  # Older YAML files may still request wrap failures.
+        node._pass_statuses.remove(7)  # A local override can exclude wrap-target results.
         for distance, status in (
-            (1.2, 3), (1.2, 2), (1.2, 7), (math.nan, 0), (math.inf, 0), (0.0, 0), (0.04, 0), (4.1, 0)
+            (1.2, 3), (1.2, 2), (1.2, 7), (math.nan, 0), (math.inf, 0), (-0.01, 0), (4.1, 0)
         ):
             node._queue_sample(time.monotonic(), distance, status)
             node._publish_sample()
@@ -581,15 +581,43 @@ class PeripheralTests(unittest.TestCase):
         self.assertEqual(node._publisher.publish.call_count, 2)
         self.assertEqual(node._publisher.publish.call_args.args[0].range, 0.5)
 
-    def test_wrap_checked_near_ground_has_separate_output(self) -> None:
+    def test_near_ground_does_not_divert_accepted_ranges(self) -> None:
         node = self._rangefinder_node()
         with patch.object(node, "_ground_publisher") as ground:
             for status in (0, 3, 6, 7, 11):
                 node._queue_sample(time.monotonic(), 0.018, status)
                 node._publish_sample()
-            node._publisher.publish.assert_not_called()
+            messages = [call.args[0] for call in node._publisher.publish.call_args_list]
+            self.assertEqual(len(messages), 4)  # 0, 6, 7, 11 in clover.launch
+            for message in messages:
+                self.assertAlmostEqual(message.range, 0.018)
+                self.assertEqual((message.min_range, message.max_range), (0.0, 4.0))
             self.assertEqual(ground.publish.call_count, 2)
             self.assertAlmostEqual(ground.publish.call_args.args[0].range, 0.018)
+            self.assertEqual(ground.publish.call_args.args[0].max_range, 0.05)
+            node._queue_sample(time.monotonic(), 0.0, 0)
+            node._publish_sample()
+            self.assertEqual(node._publisher.publish.call_args.args[0].range, 0.0)
+
+    def test_selfcheck_px4_battery_event_is_distinct_from_mode_rejection(self) -> None:
+        check = Selfcheck()
+        self.addCleanup(check.destroy_node)
+        with patch("clover_peripherals.selfcheck.report") as report:
+            check._status_event(StatusEvent(px4_id=10503063))
+            self.assertTrue(check.mode_switch_rejected)
+            self.assertIsNone(check.battery_emergency)
+            check._status_event(StatusEvent(px4_id=2186304))
+            self.assertEqual(check.battery_emergency, 2186304)
+            report.assert_called_with(False, "PX4", "EVENT 2186304 emergency battery warning")
+
+    def test_selfcheck_distinguishes_fcu_and_pi_ranges(self) -> None:
+        check = Selfcheck()
+        self.addCleanup(check.destroy_node)
+        check._fcu_range(Range(min_range=0.0, max_range=4.0, range=0.75))
+        self.assertEqual(check.fcu_range[1], 0.75)
+        self.assertFalse(check.range_status(time.monotonic())[0])
+        check._fcu_range(Range(min_range=0.0, max_range=4.0, range=math.nan))
+        self.assertIsNone(check.fcu_range[1])
 
     def test_selfcheck_rejects_duplicate_timestamps_on_range_topic(self) -> None:
         first = Range(min_range=0.0, max_range=4.0, range=0.5)

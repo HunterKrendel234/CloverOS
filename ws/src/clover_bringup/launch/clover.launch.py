@@ -21,7 +21,7 @@ GCS_BRIDGE_URLS = {
 
 
 def _resolve_gcs_url(config: dict) -> str:
-    value = config.get("gcs_url", config.get("gcs_bridge", "udp-pb"))
+    value = config.get("gcs_url", config.get("gcs_bridge", "tcp"))
     if value is False or value is None:
         return ""
     if isinstance(value, str):
@@ -119,7 +119,7 @@ def _launch_camera(context, *args, **kwargs):
 
     camera_enabled = bool(features.get("camera", True))
     aruco_enabled = bool(features.get("aruco", False))
-    aruco_detect_enabled = aruco_enabled and bool(features.get("aruco_detect", False))
+    aruco_detect_enabled = aruco_enabled and bool(features.get("aruco_detect", True))
     aruco_map_enabled = aruco_enabled and bool(features.get("aruco_map", False))
     # Prefer aruco_vpe and keep vpe_publisher as a fallback for older configs.
     vpe_enabled = (
@@ -129,7 +129,7 @@ def _launch_camera(context, *args, **kwargs):
         and bool(features.get("aruco_vpe", features.get("vpe_publisher", False)))
     )
     vpe = dict(config.get("vpe_publisher", {}) or {})
-    force_init = bool(vpe.get("force_init", vpe.get("publish_zero", False)))
+    force_init = bool(vpe.get("force_init", False) or vpe.get("publish_zero", False))
     optical_flow_enabled = bool(features.get("optical_flow", True))
 
     led_nodes = []
@@ -282,7 +282,7 @@ def _launch_camera(context, *args, **kwargs):
                 aruco_detect["known_vertical"] = ""
             if ceiling_flip:
                 aruco_detect["flip_vertical"] = True
-            aruco_detect["use_map_markers"] = bool(aruco_map_enabled)
+            aruco_detect["use_map_markers"] = aruco_map_enabled and bool(aruco_detect.get("use_map_markers", True))
             components.append(
                 ComposableNode(
                     package="aruco_pose",
@@ -295,7 +295,7 @@ def _launch_camera(context, *args, **kwargs):
 
         if optical_flow_enabled:
             optical_flow = dict(config.get("optical_flow", {}) or {})
-            optical_flow.setdefault("disable_on_vpe", vpe_enabled)
+            optical_flow.setdefault("disable_on_vpe", True)
             components.append(
                 ComposableNode(
                     package="clover_core",
@@ -344,10 +344,9 @@ def _launch_camera(context, *args, **kwargs):
         if vpe_enabled:
             vpe_remappings.append(("/vpe_publisher/pose_cov", "/aruco_map/pose"))
             vpe["frame_id"] = "aruco_map_detected"
-            vpe.setdefault("offset_frame_id", "aruco_map")
         else:
             vpe["frame_id"] = ""
-            vpe["offset_frame_id"] = ""
+        vpe.setdefault("offset_frame_id", "aruco_map")
         components.append(
             ComposableNode(
                 package="clover_core",

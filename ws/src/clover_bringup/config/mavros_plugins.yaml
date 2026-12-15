@@ -1,4 +1,4 @@
 /**:
   ros__parameters:
-    # ROS 2 names the Clover v0.25 vision_pose_estimate plugin vision_pose.
-    plugin_allowlist: [altitude, command, distance_sensor, rangefinder, ftp, global_position, imu, local_position, manual_control, param, px4flow, rc_io, setpoint_attitude, setpoint_position, setpoint_raw, setpoint_velocity, sys_status, sys_time, vision_pose]
+    # ROS 2 names the Clover v0.24 vision_pose_estimate plugin vision_pose.
+    plugin_allowlist: [altitude, command, distance_sensor, ftp, global_position, imu, local_position, manual_control, param, px4flow, rc_io, setpoint_attitude, setpoint_position, setpoint_raw, setpoint_velocity, sys_status, sys_time, vision_pose]

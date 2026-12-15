@@ -1,5 +1,5 @@
 # ==============================================================================
-# Основные настройки Clover (соответствуют clover.launch и aruco.launch v0.25)
+# Основные настройки Clover (соответствуют clover.launch и aruco.launch v0.24)
 # После изменения параметров перезапустите стек: sudo systemctl restart clover
 # ==============================================================================
 
@@ -7,7 +7,7 @@ features:
   camera: true           # основная камера (main_camera)
   # Для полётов по карте меток ArUco установите все четыре параметра ниже в true.
   aruco: false           # общий переключатель ArUco
-  aruco_detect: false    # распознавание одиночных меток
+  aruco_detect: true     # распознавание одиночных меток
   aruco_map: false       # локализация по карте меток
   aruco_vpe: false       # передача позиции и курса по карте в PX4
   optical_flow: true     # навигация по Optical Flow
@@ -16,10 +16,10 @@ features:
   mavros: true           # связь с полётным контроллером PX4
   web: true              # web_video_server и веб-панель
 
-# Основные параметры ArUco (как в оригинальном aruco.launch v0.25)
+# Основные параметры ArUco (как в оригинальном aruco.launch v0.24)
 aruco:
   map: map.txt           # файл карты из ~/maps/ (например: map.txt, cmit.txt)
-  length: 0.22           # размер стороны одиночных маркеров вне карты, м (v0.25)
+  length: 0.22           # размер стороны одиночных маркеров вне карты, м (v0.24)
   placement: floor       # расположение карты: floor (пол) или ceiling (потолок)
   dictionary: 2          # словарь OpenCV: 2 = DICT_4X4_250
   known_vertical: map    # выравнивание по вертикали (map или "" для отключения)
@@ -41,15 +41,13 @@ aruco_map:
 aruco_detect:
   enabled: true
   dictionary: 2
-  max_fps: 15.0  # Camera and optical flow keep the 30 Hz capture cadence.
-  debug_fps: 10.0
   adaptive_thresh_constant: 7.0
   adaptive_thresh_win_size_min: 3
   adaptive_thresh_win_size_max: 23
   adaptive_thresh_win_size_step: 10
   min_marker_perimeter_rate: 0.075
   polygonal_approx_accuracy_rate: 0.03
-  corner_refinement_method: 1  # SUBPIX avoids the CONTOUR assertion in OpenCV 4.6.
+  corner_refinement_method: 2  # CORNER_REFINE_CONTOUR
   estimate_poses: true
   send_tf: true
   use_map_markers: true
@@ -63,15 +61,13 @@ optical_flow:
   enabled: true
   roi: 128
   roi_rad: 0.8
-  min_stddev: 2.0
-  allow_tf_gyro_fallback: true  # Use stamped TF when IMU rates do not cover the image pair.
   calc_flow_gyro: true   # PX4 v1.13 LPE gyro compensation requires finite samples.
-  disable_on_vpe: false  # A ROS pose does not establish that LPE fused the measurement.
+  disable_on_vpe: true  # Suppress flow for 100 ms after a vision pose.
   local_frame: map
   fcu_frame: base_link
 
 vpe_publisher:
-  frame_id: aruco_map
+  frame_id: aruco_map_detected
   offset_frame_id: aruco_map
   offset_timeout: 3.0
   publish_pose_cov: false
@@ -89,17 +85,9 @@ camera_ros:
   format: RGB888  # libcamera RGB888 is ROS bgr8 on this platform.
   frame_id: main_camera_optical
   camera_info_file: fisheye_cam_960x720.yaml
-  ExposureTimeMode: 1  # Manual shutter. ExposureShort only biases the auto shutter.
-  AnalogueGainMode: 0   # Automatic gain with the shutter held fixed.
-  ExposureTime: 5000   # Microseconds. Normal indoor lighting.
-  # For either preset, comment out the active ExposureTime above before uncommenting:
-  # ExposureTime: 1500  # Bright hall / Clover 5 shutter.
-  # ExposureTime: 8500  # Dim room, more light at the cost of more motion blur.
-  Sharpness: 1.5
-  Contrast: 1.0
-  NoiseReductionMode: 1  # Fast
+  # v0.24 leaves shutter, gain and sharpening to the camera driver.
   use_node_time: false  # Preserve sensor capture time in the ROS clock domain.
-  FrameDurationLimits: [33333, 33333]
+  FrameDurationLimits: [25000, 25000]  # 40 Hz requested. Use actual sensor timestamps.
 
 # Крепление камеры по умолчанию в Clover: direction_z=down, direction_y=backward.
 camera_tf:
@@ -120,7 +108,7 @@ camera_splitter:
   throttled_image_topic: /main_camera/image_raw_throttled
   output_width: 320
   output_height: 240
-  output_fps: 35.0  # Capture is 30 Hz. Leave headroom for callback arrival jitter.
+  output_fps: 40.0
   throttled_fps: 5.0
   jpeg_quality: 85
 
@@ -142,8 +130,8 @@ rangefinder:
   topic: /rangefinder/range
   timing_budget_ms: 100
   min_signal: 0.4  # MCPS
-  pass_statuses: [0, 6, 11]
-  min_range: 0.0  # Advertised to PX4. The driver still rejects readings below 5 cm.
+  pass_statuses: [0, 6, 7, 11]  # Clover v0.24 includes ST wrap-target status 7.
+  min_range: 0.0
   max_range: 4.0
   field_of_view: 0.471239
 
@@ -175,8 +163,8 @@ mavros:
   fcu_conn: auto  # auto, usb, or uart
   fcu_url: ""  # An explicit MAVROS URL overrides fcu_conn.
   fcu_baud: 921600
-  # Permanent UDP broadcast to QGroundControl on 14550, with replies on 14555.
-  # Other modes: udp-b (until first reply), udp (manual), tcp (5760), false.
+  # Default TCP listener on 5760. udp-pb broadcasts to 14550 with replies on 14555.
+  # Other modes: udp-b (until first reply), udp (manual), false.
   gcs_bridge: tcp
   # gcs_url: "udp://0.0.0.0:14555@192.168.11.2:14550"  # Optional explicit override.
   tgt_system: "1"

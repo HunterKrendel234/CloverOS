@@ -7,12 +7,20 @@
     time_ref_source: fcu
     timesync_mode: MAVLINK
     timesync_rate: 10.0
-    convergence_window: 100
+    convergence_window: 500  # Noetic and Jazzy sys_time default.
     max_rtt_sample: 10  # ms
     system_time_rate: 1.0
 /**/global_position:
   ros__parameters:
+    frame_id: map
+    child_frame_id: base_link
+    rot_covariance: 99999.0
+    gps_uere: 1.0
+    use_relative_alt: true
     tf.send: false  # local_position owns map -> base_link.
+    tf.frame_id: map
+    tf.global_frame_id: earth
+    tf.child_frame_id: base_link
 /**/imu:
   ros__parameters:
     frame_id: base_link
@@ -45,21 +53,21 @@
 /**/px4flow:
   ros__parameters:
     frame_id: px4flow
-    ranger_fov: 0.1186823891356144  # 6.8 degrees in Clover v0.25.
+    ranger_fov: 0.1186823891356144  # 6.8 degrees in Clover v0.24.
     ranger_min_range: 0.3
     ranger_max_range: 5.0
 /**/distance_sensor:
   ros__parameters:
     config: |
       /mavros/distance_sensor/rangefinder:
-        # FCU -> ROS, e.g. a rangefinder connected directly to PX4 (Clover v0.25).
+        # FCU -> ROS, e.g. a rangefinder connected directly to PX4 (Clover v0.24).
         id: 0
         frame_id: rangefinder
         field_of_view: 0.5
         orientation: PITCH_270
       /rangefinder/range:
-        # Pi VL53L1X -> FCU, via the same topic and sensor ID as Clover v0.25.
+        # Pi VL53L1X -> FCU, via the same topic and sensor ID as Clover v0.24.
         subscriber: true
         id: 1
         orientation: PITCH_270
-        covariance: 1  # MAVLink cm² (1e-4 m²), as in v0.25. Below LPE's variance threshold.
+        covariance: 1  # MAVLink cm² (1e-4 m²), as in v0.24. Below LPE's variance threshold.

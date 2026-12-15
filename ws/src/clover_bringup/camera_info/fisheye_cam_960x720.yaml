@@ -7,7 +7,7 @@ camera_matrix:
   rows: 3
   cols: 3
   data: [498.7182711921952, 0.0, 480.0, 0.0, 499.76427719220777, 360.0, 0.0, 0.0, 1.0]
-distortion_model: rational_polynomial
+distortion_model: plumb_bob
 distortion_coefficients:
   rows: 1
   cols: 8
