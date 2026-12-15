@@ -24,6 +24,7 @@
   <exec_depend>tf2_ros</exec_depend>
 
   <test_depend>clover_msgs</test_depend>
+  <test_depend>clover_show</test_depend>
   <test_depend>composition_interfaces</test_depend>
   <test_depend>geometry_msgs</test_depend>
   <test_depend>mavros_msgs</test_depend>

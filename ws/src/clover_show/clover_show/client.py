@@ -11,7 +11,7 @@ import subprocess
 import struct
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from copy import copy
 from dataclasses import replace
 from pathlib import Path, PureWindowsPath
@@ -33,7 +33,7 @@ from tf2_ros import StaticTransformBroadcaster
 from .animation import Animation, Frame
 from .config import ShowConfig, atomic_write, config_spec
 from .protocol import StreamDecoder, create_action_message, create_response, discovery_endpoint
-from .ros_control import FCU_STATE_TIMEOUT, CloverControl
+from .ros_control import FCU_STATE_TIMEOUT, CloverControl, FrameCancelled, FrameServiceError
 
 
 LOG = logging.getLogger("clover_show.client")
@@ -58,7 +58,7 @@ def _valid_position(telemetry: Any) -> bool:
 
 def _require_service_success(response: Any, action: str) -> None:
     if response is None:
-        raise RuntimeError(f"No service response ({action})")
+        raise RuntimeError(f"No service response ({action}), outcome unknown")
     if not response.success:
         raise RuntimeError(f"{response.message or 'Request rejected'} ({action})")
 
@@ -76,13 +76,14 @@ def _quaternion(roll: float, pitch: float, yaw: float) -> tuple[float, float, fl
 class SequenceRunner:
     """Cancelable/pauseable absolute-time frame scheduler used by remote show commands."""
 
-    def __init__(self, execute):
+    def __init__(self, execute, *, condition: threading.Condition | None = None):
         self._execute = execute
-        self._condition = threading.Condition()
+        self._condition = condition if condition is not None else threading.Condition()
         self._thread: threading.Thread | None = None
         self._frames: list[Frame] = []
         self._next_at = 0.0
         self._stop_count = 0
+        self._failure_count = 0
         self._cancelled = False
         self._paused = False
         self._closed = False
@@ -91,20 +92,27 @@ class SequenceRunner:
     @property
     def stop_count(self) -> int:
         with self._condition:
-            return self._stop_count
+            # A frame failure invalidates a Start already collecting telemetry.
+            return self._stop_count + self._failure_count
 
     def start(self, frames: list[Frame], start_at: float, *, stop_count: int | None = None) -> None:
         if not math.isfinite(start_at):
             raise ValueError("Animation start time must be finite")
-        if stop_count is None:
-            stop_count = self.stop_count
-        self.stop(wait=True)
         with self._condition:
-            if self._closed:
+            # Never stop a newer queue on behalf of an obsolete Start.
+            if self._closed or (stop_count is not None and stop_count != self.stop_count):
                 return
-            # Only our stop above is expected. A stop during telemetry or join
-            # invalidates this start even when OFFBOARD has already returned.
-            if self._stop_count != stop_count + 1:
+            self.stop()
+            stops = self._stop_count
+            thread = self._thread
+        if thread and thread is not threading.current_thread():
+            thread.join()
+        with self._condition:
+            if self._closed or self._stop_count != stops:
+                return
+            # Prepared launches must also survive the previous frame's result.
+            # An immediate operator land has no preparation token.
+            if stop_count is not None and self.stop_count != stop_count + 1:
                 LOG.warning("Discarded a show start interrupted during preparation")
                 return
             self._frames = list(frames)
@@ -164,7 +172,13 @@ class SequenceRunner:
                     self._next_at += frame.delay
                     self.last_task = frame.action
                 self._execute(frame)
+        except FrameCancelled:
+            return
         except Exception as exc:
+            # A stop during discovery supersedes a failure before submission.
+            # Preserve refusals and unknown outcomes of requests already sent.
+            if isinstance(exc, FrameServiceError) and self.cancelled:
+                return
             failure = f"Error {frame.action} #{frame.number}: {exc}"
             LOG.exception("Animation frame %s failed", frame.number)
         finally:
@@ -173,6 +187,7 @@ class SequenceRunner:
                 self._frames.clear()
                 if failure:
                     self._cancelled = True
+                    self._failure_count += 1
                 self.last_task = failure or "No task"
 
 
@@ -185,7 +200,8 @@ class CloverShowNode(Node):
         self.config = ShowConfig(self.config_path)
         self.data_dir = self.config_path.parent
         self.animation_path = self.data_dir / "animation.csv"
-        self.control = CloverControl(self)
+        self._frame_condition = threading.Condition()
+        self.control = CloverControl(self, frame_dispatch=self._dispatch_frame_request)
         self.fcu_state: State | None = None
         self._state_received = -math.inf
         self._offboard_seen = False
@@ -202,7 +218,7 @@ class CloverShowNode(Node):
         self._compass_received = -math.inf
         self.git_version = self._git_version()
         self.static_broadcaster = StaticTransformBroadcaster(self)
-        self.runner = SequenceRunner(self.execute_frame)
+        self.runner = SequenceRunner(self.execute_frame, condition=self._frame_condition)
         self.create_subscription(State, "/mavros/state", self._state_callback, qos_profile_sensor_data)
         self.create_subscription(Bool, "/emergency", self._emergency_callback, 10)
         self.create_subscription(BatteryState, "/mavros/battery", self._battery_callback, qos_profile_sensor_data)
@@ -221,24 +237,30 @@ class CloverShowNode(Node):
             self._publish_floor_frame()
 
     def _state_callback(self, message: State) -> None:
-        self.fcu_state = message
-        self._state_received = time.monotonic()
-        offboard = message.connected and message.armed and message.mode == "OFFBOARD"
-        if not message.connected:
-            self.runner.stop()
-        elif self._landing:
-            # OFFBOARD may continue until AUTO.LAND, but returning to it after
-            # another mode or a disarm must not resume a pending landing.
-            if message.armed and message.mode != "AUTO.LAND" and not (self._offboard_seen and offboard):
+        with self._frame_condition:
+            now = time.monotonic()
+            # A fresh heartbeat must not revive work prepared before a gap.
+            gap = (self.fcu_state is not None and self.fcu_state.connected and
+                   now - self._state_received > FCU_STATE_TIMEOUT)
+            self.fcu_state = message
+            self._state_received = now
+            offboard = message.connected and message.armed and message.mode == "OFFBOARD"
+            if gap or not message.connected:
                 self.runner.stop()
-        elif self._offboard_seen and not offboard:
-            self.runner.stop()
-        self._offboard_seen = offboard
+            elif self._landing:
+                # OFFBOARD may continue until AUTO.LAND, but returning to it after
+                # another mode or a disarm must not resume a pending landing.
+                if message.armed and message.mode != "AUTO.LAND" and not (self._offboard_seen and offboard):
+                    self.runner.stop()
+            elif self._offboard_seen and not offboard:
+                self.runner.stop()
+            self._offboard_seen = offboard
 
     def _emergency_callback(self, message: Bool) -> None:
-        self._emergency = message.data
-        if self._emergency:
-            self.runner.stop()
+        with self._frame_condition:
+            self._emergency = message.data
+            if self._emergency:
+                self.runner.stop()
 
     def connected_state(self) -> State | None:
         state = self.fcu_state
@@ -480,6 +502,21 @@ class CloverShowNode(Node):
                 result = False
                 self.get_logger().warning(f"Could not parse MAVROS parameter line {row_number}")
         return result
+
+    def _dispatch_frame_request(self, key: str, send: Callable, request: Any, deadline: float) -> Any:
+        # Discovery can outlast the frame's FCU checks. Serialize only the
+        # final check and submission with stop(), never the response wait.
+        with self._frame_condition:
+            if self.runner.cancelled or self._emergency:
+                raise FrameCancelled()
+            state = self.connected_state()
+            if not state:
+                raise FrameServiceError(f"No fresh FCU state before {key}")
+            if (state.armed and state.mode != "OFFBOARD") or (key == "land" and not state.armed):
+                raise FrameServiceError(f"FCU not ready for {key} (mode: {state.mode})")
+            if time.monotonic() >= deadline:
+                raise FrameServiceError(f"Service {key} timed out before submission")
+            return send(request)
 
     def execute_frame(self, frame: Frame) -> None:
         if self.runner.cancelled or self._emergency:

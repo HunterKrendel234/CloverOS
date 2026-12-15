@@ -61,6 +61,8 @@
 #include <clover_msgs/srv/set_yaw.hpp>
 #include <clover_msgs/srv/set_yaw_rate.hpp>
 
+#include "offboard_command.hpp"
+
 using namespace std::chrono_literals;
 
 namespace clover_core
@@ -406,6 +408,8 @@ private:
     mavros_msgs::msg::State previous;
     {
       std::lock_guard<std::mutex> lock(telemetry_mutex_);
+      command_history_.observe(
+        state_, state, receipt_age(state_received_) > state_timeout_.seconds(), land_only_in_offboard_);
       previous = state_;
       state_ = state;
       state_received_ = SteadyClock::now();
@@ -653,30 +657,37 @@ private:
 
   mavros_msgs::msg::State check_state()
   {
-    std::optional<SteadyClock::time_point> received;
-    mavros_msgs::msg::State state;
-    {
-      std::lock_guard<std::mutex> lock(telemetry_mutex_);
-      received = state_received_;
-      state = state_;
-    }
-    const auto age = receipt_age(received);
+    std::lock_guard<std::mutex> lock(telemetry_mutex_);
+    return check_state_locked();
+  }
+
+  mavros_msgs::msg::State check_state_locked()
+  {
+    const auto age = receipt_age(state_received_);
     if (age > state_timeout_.seconds()) {
       RCLCPP_WARN(get_logger(),
         "MAVROS state callback age %.3f s (limit %.3f s, matched publishers %zu)",
         age, state_timeout_.seconds(), state_sub_->get_publisher_count());
       throw OffboardError("state_watchdog_timeout", "State timeout, check mavros settings");
     }
-    if (!state.connected) {
+    if (!state_.connected) {
       throw OffboardError(
         "fcu_disconnected", "No connection to FCU, https://clover.coex.tech/connection");
     }
-    return state;
+    return state_;
   }
 
-  void check_manual_control()
+  uint64_t check_land_locked()
   {
-    std::lock_guard<std::mutex> lock(telemetry_mutex_);
+    const auto state = check_state_locked();
+    if (land_only_in_offboard_ && state.mode != "OFFBOARD") {
+      throw std::runtime_error("Copter is not in OFFBOARD mode");
+    }
+    return command_history_.land_invalidations;
+  }
+
+  void check_manual_control_locked()
+  {
     if (manual_control_timeout_.nanoseconds() != 0 &&
       timed_out(manual_control_, manual_control_timeout_))
     {
@@ -705,42 +716,59 @@ private:
     return status_text_;
   }
 
+  struct TransitionDeadline
+  {
+    rclcpp::Time ros_start;
+    SteadyClock::time_point deadline;
+  };
+
+  TransitionDeadline start_transition(const rclcpp::Duration & timeout) const
+  {
+    return {now(), SteadyClock::now() + std::chrono::nanoseconds(timeout.nanoseconds())};
+  }
+
   void wait_for_state(
     const std::function<bool(const mavros_msgs::msg::State &)> & predicate,
-    const rclcpp::Time & start, const rclcpp::Duration & timeout, const std::string & description,
+    const TransitionDeadline & wait, const std::string & description,
     bool require_offboard = false)
   {
     while (rclcpp::ok()) {
-      const auto state = require_offboard ? check_offboard_transition() : check_state();
-      if (predicate(state)) {
-        return;
+      {
+        std::lock_guard<std::recursive_mutex> lock(control_mutex_);
+        std::lock_guard<std::mutex> telemetry_lock(telemetry_mutex_);
+        const auto state = require_offboard ?
+          check_offboard_transition_locked() : check_state_locked();
+        // Judge the callback timestamp, not when this polling loop woke up.
+        if (state_received_ && *state_received_ <= wait.deadline && predicate(state)) {
+          return;
+        }
       }
-      if ((now() - start) > timeout) {
+      if (SteadyClock::now() >= wait.deadline) {
         std::string error = description;
         const auto text = status_snapshot();
-        if (rclcpp::Time(text.header.stamp, get_clock()->get_clock_type()) > start) {
+        if (rclcpp::Time(text.header.stamp, get_clock()->get_clock_type()) > wait.ros_start) {
           error += ": " + text.text;
         }
         throw std::runtime_error(error);
       }
-      std::this_thread::sleep_for(100ms);
+      std::this_thread::sleep_until(std::min(SteadyClock::now() + 100ms, wait.deadline));
     }
     throw std::runtime_error("ROS shutdown while waiting for FCU state");
   }
 
-  template<typename ClientT, typename RequestT>
+  template<typename ClientT, typename RequestT, typename BeforeSend>
   typename ClientT::SharedFuture send_and_wait(
-    const typename RequestT::SharedPtr & request, const typename ClientT::SharedPtr & client,
-    const std::string & service_name, bool require_offboard = false)
+    const std::shared_ptr<RequestT> & request, const std::shared_ptr<ClientT> & client,
+    const std::string & service_name, BeforeSend before_send)
   {
     if (!client->wait_for_service(1s)) {
       throw std::runtime_error("Service unavailable: " + service_name);
     }
     auto future = [&]() {
         std::lock_guard<std::recursive_mutex> lock(control_mutex_);
-        if (require_offboard) {
-          check_offboard_transition();
-        }
+        // handle_state updates telemetry before it can acquire control_mutex_.
+        std::lock_guard<std::mutex> telemetry_lock(telemetry_mutex_);
+        before_send();
         return client->async_send_request(request);
       }();
     if (future.wait_for(2s) != std::future_status::ready) {
@@ -753,8 +781,14 @@ private:
   mavros_msgs::msg::State check_offboard_transition(bool allow_prestream = false)
   {
     std::lock_guard<std::recursive_mutex> lock(control_mutex_);
-    const auto state = check_state();
-    if (!wait_armed_ || setpoint_type_ == NONE ||
+    std::lock_guard<std::mutex> telemetry_lock(telemetry_mutex_);
+    return check_offboard_transition_locked(allow_prestream);
+  }
+
+  mavros_msgs::msg::State check_offboard_transition_locked(bool allow_prestream = false)
+  {
+    const auto state = check_state_locked();
+    if (!wait_armed_ || setpoint_type_ == NONE || command_history_.transition_interrupted ||
       (state.mode != "OFFBOARD" &&
       !(allow_prestream && preoffboard_mode_ && state.mode == *preoffboard_mode_)))
     {
@@ -767,7 +801,7 @@ private:
   {
     auto state = check_offboard_transition(true);
     if (state.mode != "OFFBOARD") {
-      const auto start = now();
+      const auto wait = start_transition(offboard_timeout_);
       RCLCPP_INFO(get_logger(), "switch to OFFBOARD");
       auto request = std::make_shared<mavros_msgs::srv::SetMode::Request>();
       request->custom_mode = "OFFBOARD";
@@ -775,17 +809,19 @@ private:
       SteadyClock::time_point next_request{};
       std::optional<int64_t> request_id;
       try {
-        while (rclcpp::ok() && (now() - start) <= offboard_timeout_) {
+        while (rclcpp::ok() && SteadyClock::now() <= wait.deadline) {
           {
             std::lock_guard<std::recursive_mutex> lock(control_mutex_);
-            if (check_offboard_transition(true).mode == "OFFBOARD") {
+            std::lock_guard<std::mutex> telemetry_lock(telemetry_mutex_);
+            if (check_offboard_transition_locked(true).mode == "OFFBOARD") {
               preoffboard_mode_.reset();
               break;
             }
             const auto tick = SteadyClock::now();
             if (setpoint_stream_started_ && tick - *setpoint_stream_started_ >= retry_interval &&
-              tick >= next_request && set_mode_client_->service_is_ready())
+              tick >= next_request && tick <= wait.deadline && set_mode_client_->service_is_ready())
             {
+              check_manual_control_locked();
               if (request_id) {
                 set_mode_client_->remove_pending_request(*request_id);
                 request_id.reset();
@@ -794,7 +830,7 @@ private:
               next_request = tick + retry_interval;
             }
           }
-          std::this_thread::sleep_for(20ms);
+          std::this_thread::sleep_until(std::min(SteadyClock::now() + 20ms, wait.deadline));
         }
       } catch (...) {
         if (request_id) {
@@ -805,22 +841,27 @@ private:
       if (request_id) {
         set_mode_client_->remove_pending_request(*request_id);
       }
-      wait_for_state([](const auto & value) {return value.mode == "OFFBOARD";}, start,
-        offboard_timeout_, "OFFBOARD timed out");
+      wait_for_state([](const auto & value) {return value.mode == "OFFBOARD";}, wait,
+        "OFFBOARD timed out");
     }
     state = check_offboard_transition();
     if (!state.armed) {
-      const auto start = now();
+      const auto wait = start_transition(arming_timeout_);
       RCLCPP_INFO(get_logger(), "arming");
       auto request = std::make_shared<mavros_msgs::srv::CommandBool::Request>();
       request->value = true;
-      auto future = send_and_wait<rclcpp::Client<mavros_msgs::srv::CommandBool>,
-        mavros_msgs::srv::CommandBool::Request>(request, arming_client_, topic("cmd/arming"), true);
+      auto future = send_and_wait(
+        request, arming_client_, topic("cmd/arming"), [this, &wait]() {
+          check_offboard_transition_locked();
+          check_manual_control_locked();
+          if (SteadyClock::now() > wait.deadline) {
+            throw std::runtime_error("Arming timed out");
+          }
+        });
       if (!future.get()->success) {
         throw std::runtime_error("FCU rejected arming request");
       }
-      wait_for_state([](const auto & value) {return value.armed;}, start,
-        arming_timeout_, "Arming timed out", true);
+      wait_for_state([](const auto & value) {return value.armed;}, wait, "Arming timed out", true);
     }
   }
 
@@ -1212,13 +1253,19 @@ private:
   {
     const auto stamp = now();
     success = false;
+    const CommandGuard command(busy_);
     try {
-      if (busy_.exchange(true)) {
+      if (!command) {
         throw std::runtime_error("Busy");
       }
-      check_state();
-      if (auto_arm) {
-        check_manual_control();
+      uint64_t revision;
+      {
+        std::lock_guard<std::mutex> telemetry_lock(telemetry_mutex_);
+        check_state_locked();
+        if (auto_arm) {
+          check_manual_control_locked();
+        }
+        revision = command_history_.revision;
       }
       if (frame_id.empty()) {
         frame_id = local_frame_;
@@ -1405,9 +1452,13 @@ private:
           next_yaw, next_yaw_frame, local_frame_, builtin_interfaces::msg::Time{});
       }
 
-      const auto current_state = check_state();
-      if (current_state.mode != state.mode || current_state.armed != state.armed) {
-        throw std::runtime_error("FCU mode or arming state changed while preparing the setpoint");
+      std::unique_lock<std::mutex> commit_lock(telemetry_mutex_);
+      check_state_locked();
+      if (command_history_.revision != revision) {
+        throw std::runtime_error("FCU state changed while preparing the setpoint");
+      }
+      if (auto_arm) {
+        check_manual_control_locked();
       }
       const auto publish_stamp = now();
       setpoint_type_ = next_type;
@@ -1456,6 +1507,7 @@ private:
       if (std::isfinite(thrust)) setpoint_thrust_ = thrust;
 
       wait_armed_ = auto_arm;
+      command_history_.transition_interrupted = false;
       preoffboard_mode_.reset();
       if (auto_arm && state.mode != "OFFBOARD") {
         preoffboard_mode_ = state.mode;
@@ -1467,6 +1519,7 @@ private:
       } else if (next_type == VELOCITY || next_type == ATTITUDE || next_type == RATES) {
         deactivate_target();
       }
+      commit_lock.unlock();
       publish(publish_stamp);
       setpoint_timer_->reset();
       publish_state();
@@ -1492,7 +1545,6 @@ private:
       response_message = error.what();
       RCLCPP_INFO(get_logger(), "%s", response_message.c_str());
     }
-    busy_.store(false);
     return true;
   }
 
@@ -1614,29 +1666,31 @@ private:
   void land(
     const std_srvs::srv::Trigger::Request &, std_srvs::srv::Trigger::Response & response)
   {
-    if (busy_.exchange(true)) {
+    const CommandGuard command(busy_);
+    if (!command) {
       response.message = "Busy";
       return;
     }
     try {
-      const auto state = check_state();
-      if (land_only_in_offboard_ && state.mode != "OFFBOARD") {
-        throw std::runtime_error("Copter is not in OFFBOARD mode");
-      }
+      uint64_t invalidations;
       {
-        std::lock_guard<std::recursive_mutex> lock(control_mutex_);
-        land_request_pending_ = true;
+        std::lock_guard<std::mutex> lock(telemetry_mutex_);
+        invalidations = check_land_locked();
       }
       auto request = std::make_shared<mavros_msgs::srv::SetMode::Request>();
       request->custom_mode = "AUTO.LAND";
-      auto future = send_and_wait<rclcpp::Client<mavros_msgs::srv::SetMode>,
-        mavros_msgs::srv::SetMode::Request>(request, set_mode_client_, topic("set_mode"));
+      auto future = send_and_wait(
+        request, set_mode_client_, topic("set_mode"), [this, invalidations]() {
+          if (check_land_locked() != invalidations) {
+            throw std::runtime_error("Land request cancelled: FCU state changed");
+          }
+          land_request_pending_ = true;
+        });
       if (!future.get()->mode_sent) {
         throw std::runtime_error("Can't send set_mode request");
       }
-      const auto start = now();
-      wait_for_state([](const auto & value) {return value.mode == "AUTO.LAND";}, start,
-        land_timeout_, "Land request timed out");
+      wait_for_state([](const auto & value) {return value.mode == "AUTO.LAND";},
+        start_transition(land_timeout_), "Land request timed out");
       reset_setpoint_state("land_service", "land_accepted");
       response.success = true;
     } catch (const std::exception & error) {
@@ -1647,7 +1701,6 @@ private:
       std::lock_guard<std::recursive_mutex> lock(control_mutex_);
       land_request_pending_ = false;
     }
-    busy_.store(false);
   }
 
   void release(
@@ -1675,6 +1728,7 @@ private:
   mutable std::mutex telemetry_mutex_;
   std::recursive_mutex control_mutex_;
   mavros_msgs::msg::State state_;
+  CommandHistory command_history_;
   std::optional<SteadyClock::time_point> state_received_, local_position_received_;
   mavros_msgs::msg::StatusText status_text_;
   mavros_msgs::msg::ManualControl manual_control_;

@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
 from clover_msgs.srv import (
@@ -27,12 +28,21 @@ from std_srvs.srv import Trigger
 FCU_STATE_TIMEOUT = 3.0
 
 
+class FrameServiceError(RuntimeError):
+    """The show node rejected a motion request before submission."""
+
+
+class FrameCancelled(FrameServiceError):
+    """The sequence was stopped during service discovery."""
+
+
 class CloverControl:
     """Thin synchronous facade; callbacks are serviced by a separate executor thread."""
 
-    def __init__(self, node: Node):
+    def __init__(self, node: Node, *, frame_dispatch: Callable | None = None):
         self.node = node
         self.stopping = threading.Event()
+        self._frame_dispatch = frame_dispatch
         self.clients = {
             "navigate": node.create_client(Navigate, "/navigate"),
             "navigate_global": node.create_client(NavigateGlobal, "/navigate_global"),
@@ -53,8 +63,15 @@ class CloverControl:
         }
 
     def call(self, key: str, request: Any, timeout: float = 5.0) -> Any | None:
-        if self.stopping.is_set():
+        dispatch = self._frame_dispatch if key in ("navigate", "set_position", "land") else None
+
+        def stopped_before_send() -> None:
+            if dispatch:
+                raise FrameCancelled()
             return None
+
+        if self.stopping.is_set():
+            return stopped_before_send()
         deadline = time.monotonic() + timeout
         client = self.clients[key]
         try:
@@ -62,32 +79,44 @@ class CloverControl:
             while not client.service_is_ready():
                 remaining = discovery_deadline - time.monotonic()
                 if remaining <= 0.0:
+                    if dispatch:
+                        raise FrameServiceError(f"Service {key} unavailable, request not sent")
                     self.node.get_logger().warning(f"Service {key} is unavailable")
                     return None
                 if self.stopping.wait(min(remaining, 0.05)):
-                    return None
+                    return stopped_before_send()
             if self.stopping.is_set():
-                return None
+                return stopped_before_send()
             if time.monotonic() >= deadline:
+                if dispatch:
+                    raise FrameServiceError(f"Service {key} timed out before submission")
                 self.node.get_logger().warning(f"Service {key} timed out")
                 return None
-            future = client.call_async(request)
-            finished = threading.Event()
-            future.add_done_callback(lambda _future: finished.set())
+            if dispatch:
+                future = dispatch(key, client.call_async, request, deadline)
+            else:
+                future = client.call_async(request)
             try:
-                while not future.done():
+                finished = threading.Event()
+                future.add_done_callback(lambda _future: finished.set())
+                while True:
+                    done = future.done()
                     if self.stopping.is_set():
                         return None
                     remaining = deadline - time.monotonic()
                     if remaining <= 0.0:
-                        self.node.get_logger().warning(f"Service {key} timed out")
+                        self.node.get_logger().warning(f"Service {key} timed out after submission, outcome unknown")
                         return None
+                    if done:
+                        return future.result()
                     finished.wait(min(remaining, 0.1))
-                return future.result()
             finally:
                 if not future.done():
+                    # This stops local waiting only. ROS may already have processed the request.
                     client.remove_pending_request(future)
                     future.cancel()
+        except FrameServiceError:
+            raise
         except Exception as exc:  # ROS reports transport/service exceptions through the future.
             self.node.get_logger().warning(f"Service {key} failed: {exc}")
             return None

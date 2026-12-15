@@ -346,6 +346,311 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(runner.last_task, "No task")
             self.assertEqual([entry.args[0] for entry in call.call_args_list], ["set_position", "set_position"])
 
+    def test_interruption_during_service_discovery_prevents_dispatch(self):
+        runner = self.node.runner
+        self.addCleanup(runner.stop, wait=True)
+        self.node.config.set("LED", "use", False)
+        for action, service, interruption in (("fly", "set_position", "stop"),
+                                              ("reach_arm", "navigate", "emergency"),
+                                              ("land", "land", "POSCTL"),
+                                              ("land", "land", "disarm"),
+                                              ("fly", "set_position", "disconnect")):
+            with self.subTest(action=action, interruption=interruption):
+                self.connect_fcu(armed=True)
+                client = self.node.control.clients[service]
+                client.reset_mock()
+
+                def ready():
+                    if interruption == "stop":
+                        self.node.network._action("stop", {})
+                    elif interruption == "emergency":
+                        self.node._emergency_callback(SimpleNamespace(data=True))
+                        self.node._emergency_callback(SimpleNamespace(data=False))
+                    elif interruption == "POSCTL":
+                        self.connect_fcu(armed=True, mode="POSCTL")
+                    elif interruption == "disarm":
+                        self.connect_fcu(armed=False)
+                    else:
+                        self.node._state_callback(SimpleNamespace(connected=False, armed=False, mode=""))
+                    self.connect_fcu(armed=True)
+                    return True
+
+                client.service_is_ready.side_effect = ready
+                frame = Frame(17, 1, 2, 3, math.nan, 0, 0, 0, 0.0, action)
+                runner.start([frame], time.time())
+                runner._thread.join(2)
+                self.assertFalse(runner._thread.is_alive())
+                client.service_is_ready.assert_called()
+                client.call_async.assert_not_called()
+                self.assertTrue(runner.cancelled)
+                self.assertFalse(runner._frames)
+        self.node.network._action("emergency_land", {})
+        self.node.control.clients["emergency_land"].call_async.assert_called_once()
+
+    def test_recovered_state_gap_during_discovery_cancels_pending_motion(self):
+        runner = self.node.runner
+        self.addCleanup(runner.stop, wait=True)
+        self.node.config.set("LED", "use", False)
+        for action, service in (("fly", "set_position"), ("land", "land")):
+            with self.subTest(action=action), patch.object(time, "monotonic", return_value=100.0) as clock:
+                self.connect_fcu(armed=True)
+                clock.return_value += self.client_module.FCU_STATE_TIMEOUT - 0.1
+                client = self.node.control.clients[service]
+
+                def ready():
+                    clock.return_value += 0.3
+                    self.connect_fcu(armed=True)
+                    return True
+
+                def reply():
+                    if action == "land":
+                        self.connect_fcu(armed=False, mode="AUTO.LAND")
+                    return SimpleNamespace(success=True)
+
+                client.service_is_ready.side_effect = ready
+                client.call_async.return_value.result.side_effect = reply
+                runner.start([Frame(17, 1, 2, 3, math.nan, 0, 0, 0, 0.0, action)], time.time())
+                runner._thread.join(2)
+                self.assertFalse(runner._thread.is_alive())
+                client.service_is_ready.assert_called()
+                client.call_async.assert_not_called()
+                self.assertTrue(runner.cancelled)
+                self.assertIsNotNone(self.node.connected_state())
+
+    def test_recovered_state_gap_invalidates_waiting_queue_and_prepared_start(self):
+        runner = self.node.runner
+        self.addCleanup(runner.stop, wait=True)
+        self.node.control = Mock()
+        self.node.control.get_telemetry.return_value = SimpleNamespace(connected=True, x=0, y=0, z=0)
+        self.upload_animation(b"show\n0,0,0,0,0,0,0,0\n1,0,0,1,0,0,0,0\n")
+        start = {"time": str(time.time() + 60)}
+        with patch.object(time, "monotonic", return_value=100.0) as clock:
+            self.connect_fcu(armed=True)
+            self.assertEqual(runner.stop_count, 0)
+            self.node.network._action("start", start)
+            self.assertTrue(runner._frames)
+            token = runner.stop_count
+            clock.return_value += self.client_module.FCU_STATE_TIMEOUT
+            self.connect_fcu(armed=True)
+            self.assertEqual(runner.stop_count, token)
+            clock.return_value += self.client_module.FCU_STATE_TIMEOUT + 0.1
+            self.connect_fcu(armed=True)
+            self.assertTrue(runner.cancelled)
+            runner._thread.join(2)
+            self.assertFalse(runner._thread.is_alive())
+            runner.start([Frame(17, 1, 2, 3, math.nan, 0, 0, 0, 0.0)], time.time() + 60, stop_count=token)
+            self.node.network._action("resume", start)
+            self.assertTrue(runner.cancelled)
+            self.assertFalse(runner._frames)
+            self.node.network._action("start", start)
+            self.assertFalse(runner.cancelled)
+            self.assertTrue(runner._frames)
+            self.node.control.set_position.assert_not_called()
+
+    def test_state_expiring_during_service_discovery_prevents_dispatch(self):
+        self.connect_fcu(armed=True)
+        runner = self.node.runner
+        self.addCleanup(runner.stop, wait=True)
+        client = self.node.control.clients["set_position"]
+
+        def ready():
+            self.node._state_received -= 5
+            return True
+
+        client.service_is_ready.side_effect = ready
+        with self.assertLogs("clover_show.client", level="ERROR"):
+            runner.start([Frame(17, 1, 2, 3, math.nan, 0, 0, 0, 0.0)], time.time())
+            runner._thread.join(2)
+        self.assertFalse(runner._thread.is_alive())
+        client.call_async.assert_not_called()
+        self.assertIn("FCU", runner.last_task)
+
+        with patch.object(time, "monotonic", return_value=100.0) as clock:
+            self.connect_fcu(armed=True)
+            client.service_is_ready.side_effect = None
+            client.reset_mock()
+            checked = self.node.connected_state
+
+            def at_deadline():
+                state = checked()
+                if client.service_is_ready.called:
+                    clock.return_value = 105.0
+                return state
+
+            # Time can expire inside the final state check after discovery.
+            with patch.object(self.node, "connected_state", side_effect=at_deadline):
+                with self.assertLogs("clover_show.client", level="ERROR"):
+                    runner.start([Frame(17, 1, 2, 3, math.nan, 0, 0, 0, 0.0)], time.time())
+                    runner._thread.join(2)
+                self.assertFalse(runner._thread.is_alive())
+                self.assertIn("before submission", runner.last_task)
+            client.call_async.assert_not_called()
+
+    def test_stop_before_dispatch_does_not_turn_into_a_service_failure(self):
+        runner = self.node.runner
+        self.addCleanup(runner.stop, wait=True)
+        client = self.node.control.clients["set_position"]
+        with patch.object(time, "monotonic", return_value=100.0) as clock:
+            self.connect_fcu(armed=True)
+
+            def unavailable():
+                runner.stop()
+                clock.return_value = 101.0
+                return False
+
+            with patch.object(client, "service_is_ready", side_effect=unavailable):
+                runner.start([Frame(17, 1, 2, 3, math.nan, 0, 0, 0, 0.0)], time.time())
+                runner._thread.join(2)
+            self.assertFalse(runner._thread.is_alive())
+            self.assertTrue(runner.cancelled)
+            client.call_async.assert_not_called()
+            self.assertEqual(runner.last_task, "No task")
+
+    def test_shutdown_during_discovery_does_not_report_an_unknown_outcome(self):
+        runner = self.node.runner
+        self.addCleanup(runner.stop, wait=True)
+        self.connect_fcu(armed=True)
+        client = self.node.control.clients["set_position"]
+
+        def shutdown():
+            runner.stop(close=True)
+            self.node.control.stopping.set()
+            return False
+
+        with patch.object(client, "service_is_ready", side_effect=shutdown):
+            runner.start([Frame(17, 1, 2, 3, math.nan, 0, 0, 0, 0.0)], time.time())
+            runner._thread.join(2)
+        self.assertFalse(runner._thread.is_alive())
+        client.call_async.assert_not_called()
+        self.assertEqual(runner.last_task, "No task")
+
+    def test_late_or_missing_reply_cannot_advance_queue(self):
+        runner = self.node.runner
+        self.addCleanup(runner.stop, wait=True)
+        self.node.config.set("LED", "use", False)
+        fly = Frame(17, 1, 2, 3, math.nan, 0, 0, 0, 0.0)
+        land = Frame(18, 0, 0, 0, math.nan, 0, 0, 0, 0.0, "land")
+        client = self.node.control.clients["set_position"]
+        with patch.object(time, "monotonic", return_value=100.0) as clock:
+            self.connect_fcu(armed=True)
+
+            def unavailable():
+                clock.return_value = 101.0
+                return False
+
+            with patch.object(client, "service_is_ready", side_effect=unavailable):
+                with self.assertLogs("clover_show.client", level="ERROR"):
+                    runner.start([fly, land], time.time())
+                    runner._thread.join(2)
+                self.assertFalse(runner._thread.is_alive())
+                client.call_async.assert_not_called()
+                self.assertIn("not sent", runner.last_task)
+        for late_success in (True, False):
+            with self.subTest(late_success=late_success), patch.object(time, "monotonic", return_value=100.0) as clock:
+                self.connect_fcu(armed=True)
+                client.reset_mock()
+                future = client.call_async.return_value
+                future.result.return_value = SimpleNamespace(success=True)
+
+                def done():
+                    clock.return_value = 106.0
+                    self.connect_fcu(armed=True)
+                    return late_success
+
+                future.done.side_effect = done
+                self.node.land = Mock()
+                with self.assertLogs("clover_show.client", level="ERROR"):
+                    runner.start([fly, land], time.time())
+                    runner._thread.join(2)
+                self.assertFalse(runner._thread.is_alive())
+                self.node.land.assert_not_called()
+                self.assertTrue(runner.cancelled)
+                self.assertIn("set_position", runner.last_task)
+                self.assertIn("unknown", runner.last_task.lower())
+                if not late_success:
+                    client.remove_pending_request.assert_called_once_with(future)
+                    future.cancel.assert_called_once()
+                    future.add_done_callback.call_args.args[0](future)
+                    self.node.network._action("resume", {"time": time.time()})
+                    self.assertTrue(runner.cancelled)
+                    self.node.land.assert_not_called()
+                client.call_async.assert_called_once()
+
+    def test_stale_start_cannot_cancel_newer_queue(self):
+        runner = self.node.runner
+        self.addCleanup(runner.stop, wait=True)
+        token = runner.stop_count
+        newer = Frame(2, 0, 0, 1, math.nan, 0, 0, 0, 0.0)
+        runner.start([newer], time.time() + 60)
+        runner.start([], time.time(), stop_count=token)
+        self.assertFalse(runner.cancelled)
+        self.assertEqual(runner._frames, [newer])
+
+    def test_frame_failure_while_collecting_start_telemetry_invalidates_start(self):
+        self.connect_fcu(armed=True)
+        runner = self.node.runner
+        self.addCleanup(runner.stop, wait=True)
+        self.upload_animation(b"show\n0,0,0,0,0,0,0,0\n1,0,0,1,0,0,0,0\n")
+        requested = threading.Event()
+        self.addCleanup(requested.set)
+
+        def reject(**_kwargs):
+            requested.wait(2)
+            return SimpleNamespace(success=False, message="Busy")
+
+        def telemetry(_frame):
+            requested.set()
+            runner._thread.join(2)
+            return SimpleNamespace(connected=True, x=0, y=0, z=0)
+
+        self.node.control.set_position = Mock(side_effect=reject)
+        self.node.control.get_telemetry = Mock(side_effect=telemetry)
+        with self.assertLogs("clover_show.client", level="ERROR"):
+            runner.start([Frame(17, 1, 2, 3, math.nan, 0, 0, 0, 0.0)], time.time())
+            self.node.network._action("start", {"time": str(time.time() + 60)})
+        self.assertTrue(requested.is_set())
+        self.assertTrue(runner.cancelled)
+        self.assertFalse(runner._frames)
+        self.assertIn("Busy", runner.last_task)
+
+    def test_frame_failure_during_restart_requires_fresh_start_but_allows_operator_land(self):
+        runner = self.node.runner
+        self.addCleanup(runner.stop, wait=True)
+        fly = Frame(17, 1, 2, 3, math.nan, 0, 0, 0, 0.0)
+        next_frame = Frame(18, 1, 2, 4, math.nan, 0, 0, 0, 0.0)
+        for operator_land in (False, True):
+            with self.subTest(operator_land=operator_land):
+                entered = threading.Event()
+                executed = []
+
+                def execute(frame):
+                    if frame is fly:
+                        entered.set()
+                        with runner._condition:
+                            runner._condition.wait_for(lambda: runner.cancelled, timeout=2)
+                        raise RuntimeError("Busy")
+                    executed.append(frame.action)
+
+                with patch.object(runner, "_execute", side_effect=execute):
+                    with self.assertLogs("clover_show.client", level="ERROR"):
+                        runner.start([fly], time.time())
+                        self.assertTrue(entered.wait(2))
+                        if operator_land:
+                            self.node.network._action("land", {})
+                        else:
+                            runner.start([next_frame], time.time(), stop_count=runner.stop_count)
+                        runner._thread.join(2)
+                    self.assertFalse(runner._thread.is_alive())
+                    if operator_land:
+                        self.assertEqual(executed, ["land"])
+                    else:
+                        self.assertEqual(executed, [])
+                        self.assertTrue(runner.cancelled)
+                        self.assertIn("Busy", runner.last_task)
+                        runner.start([next_frame], time.time(), stop_count=runner.stop_count)
+                        runner._thread.join(2)
+                        self.assertEqual(executed, ["fly"])
+
     def test_failed_landing_does_not_mask_pilot_takeover_on_next_run(self):
         self.connect_fcu(armed=True)
         self.node.control = Mock()
@@ -478,6 +783,16 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse(self.node.runner._thread.is_alive())
         self.node.control.trigger.assert_called_once_with("land")
         self.node.control.set_led.assert_called_with("fill", 0, 0, 0)
+        self.assertFalse(self.node.runner.cancelled)
+        self.connect_fcu(armed=True)
+        self.node.control.reset_mock()
+        self.node.runner.start([Frame(18, 0, 0, 0, math.nan, 0, 0, 0, 0.0, "land"),
+                                Frame(19, 0, 0, 0, math.nan, 0, 0, 0, 0.0, "led_off")], time.time())
+        self.node.runner._thread.join(2)
+        self.assertFalse(self.node.runner._thread.is_alive())
+        self.node.control.trigger.assert_called_once_with("land")
+        self.assertEqual([call.args for call in self.node.control.set_led.call_args_list],
+                         [("blink_fast", 255, 0, 0), ("fill", 0, 0, 0), ("fill", 0, 0, 0)])
         self.assertFalse(self.node.runner.cancelled)
         self.node._state_callback(SimpleNamespace(connected=False, armed=False, mode=""))
         self.assertTrue(self.node.runner.cancelled)
