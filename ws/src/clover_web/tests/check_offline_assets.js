@@ -195,6 +195,66 @@ browser.document.hidden = true;
 syncPoseView();
 assert.notEqual(poseSocket.readyState, TestWebSocket.OPEN, "Hiding the tab stops telemetry and rendering");
 
+// Exercise the real visibility and hash handlers without opening video connections.
+{
+  const handlers = {};
+  const listen = (event, callback) => { handlers[event] = callback; };
+  const nodes = new Map();
+  function element(id) {
+    if (!nodes.has(id)) nodes.set(id, {
+      dataset: {}, classList: { toggle: noop }, addEventListener: noop,
+      setAttribute: noop, removeAttribute(name) { if (name === "src") this.url = null; },
+      requests: 0, url: null,
+      set src(url) { this.requests++; this.url = url; },
+    });
+    return nodes.get(id);
+  }
+  const document = {
+    documentElement: element("html"), hidden: false, addEventListener: listen,
+    getElementById: element,
+    querySelectorAll(selector) {
+      return selector === ".nav-item[data-page]" ? ["overview", "images"].map((page) => {
+        const link = element(page);
+        link.dataset.page = page;
+        return link;
+      }) : [];
+    },
+    querySelector(selector) {
+      if (selector.endsWith(".stream-tab.active")) return { dataset: {
+        topic: selector.includes("overview") ? "/main_camera/image_raw_throttled" : "/main_camera/image_raw",
+      } };
+      return element(selector);
+    },
+  };
+  const location = { protocol: "http:", host: "clover", hash: "#overview" };
+  vm.runInNewContext(app, {
+    document, location, window: { addEventListener: listen, setInterval: noop },
+    WebSocket: TestWebSocket, getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    clearInterval: noop, clearTimeout: noop, cancelAnimationFrame: noop,
+  });
+  const hd = element("overview-stream"), main = element("images-stream");
+  function hide(hidden) {
+    document.hidden = hidden;
+    handlers.visibilitychange();
+  }
+  assert.match(hd.url, /image_raw_throttled&type=ros_compressed/);
+  hide(true);
+  assert.equal(hd.url, null, "A background tab releases the HD stream");
+  hide(false);
+  hide(false);
+  assert.match(hd.url, /image_raw_throttled&type=ros_compressed/);
+  assert.equal(hd.requests, 2, "Visibility restores the selected stream once");
+  hide(true);
+  location.hash = "#images";
+  handlers.hashchange();
+  assert.equal(main.requests, 0, "Hidden navigation must not request frames");
+  hide(false);
+  assert.match(main.url, /image_raw&type=mjpeg/);
+  assert.equal(hd.url, null);
+  hide(true);
+  assert.equal(main.url, null);
+}
+
 // Verify new ROS 2 offline docs assets & search index
 const docsRoot = path.join(root, "docs-new");
 const docsPages = fs.readdirSync(docsRoot).filter((name) => name.endsWith(".html"));

@@ -58,6 +58,59 @@ class LaunchTests(unittest.TestCase):
     def mavros_arguments(self, settings):
         return self.flight_actions(settings)[0]
 
+    def test_camera_profiles_and_map_frames(self):
+        config = yaml.safe_load((BRINGUP / "config/clover.yaml").read_text(encoding="utf-8"))
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "clover.yaml"
+
+            def components():
+                path.write_text(yaml.safe_dump(config), encoding="utf-8")
+                actions = self.launch({"config_file": str(path), "led_mode": "external"})
+                container, = [a for a in actions if hasattr(a, "composable_node_descriptions")]
+                nodes = container.composable_node_descriptions
+                self.assertEqual(sum(n.plugin == "camera::CameraNode" for n in nodes), 1)
+                self.assertTrue(all(n.extra_arguments == [{"use_intra_process_comms": True}] for n in nodes))
+                return {n.name: n for n in nodes}
+
+            nodes = components()
+            self.assertNotIn("aruco_detect", nodes)
+            self.assertNotIn("aruco_map", nodes)
+            camera = nodes["camera"].parameters[0]
+            self.assertEqual((camera["width"], camera["height"], camera["sensor_mode"]), (960, 720, "1296:972"))
+            self.assertEqual(camera["FrameDurationLimits"], [33333, 33333])
+            self.assertFalse(camera["use_node_time"])
+            self.assertEqual(camera["camera_info_url"], (BRINGUP / "camera_info/fisheye_cam_960x720.yaml").as_uri())
+            split = nodes["camera_splitter_node"].parameters[0]
+            self.assertEqual((split["output_width"], split["output_height"]), (320, 240))
+            self.assertEqual((split["output_fps"], split["throttled_fps"]), (35, 5))
+            bootstrap = nodes["vpe_publisher"].parameters[0]
+            self.assertTrue(bootstrap["force_init"])
+            self.assertEqual((bootstrap["frame_id"], bootstrap["offset_frame_id"]), ("", ""))
+            self.assertFalse(nodes["optical_flow"].parameters[0]["disable_on_vpe"])
+
+            config["features"].update(aruco=True, aruco_detect=True, aruco_map=True, aruco_vpe=True)
+            nodes = components()
+            board = nodes["aruco_map"].parameters[0]
+            vpe = nodes["vpe_publisher"]
+            self.assertEqual(Path(board["map"]), BRINGUP / "maps/map.txt")
+            self.assertEqual(board["frame_id"], "aruco_map_detected")
+            self.assertEqual(board["markers_parent_frame"], "aruco_map")
+            self.assertEqual(vpe.parameters[0]["frame_id"], board["frame_id"])
+            self.assertEqual(vpe.parameters[0]["offset_frame_id"], "aruco_map")
+            self.assertIn(("/vpe_publisher/pose_cov", "/aruco_map/pose"), vpe.remappings)
+            self.assertTrue(nodes["aruco_detect"].parameters[0]["use_map_markers"])
+            self.assertFalse(nodes["optical_flow"].parameters[0]["disable_on_vpe"])
+
+    def test_fcu_auto_detection_and_explicit_override(self):
+        for usb, forced, expected in ((True, "auto", "ttyACM0"), (False, "auto", "ttyAMA0"),
+                                      (True, "uart", "ttyAMA0"), (False, "usb", "ttyACM0")):
+            with self.subTest(usb=usb, forced=forced), patch.object(Path, "exists", return_value=usb):
+                include = self.mavros_arguments({"fcu_conn": forced})
+                self.assertEqual(dict(include.launch_arguments)["fcu_url"], f"serial:///dev/{expected}:921600")
+        url = "udp://127.0.0.1:14550@127.0.0.1:14551"
+        include = self.mavros_arguments({"fcu_conn": "usb", "fcu_url": url})
+        self.assertEqual(dict(include.launch_arguments)["fcu_url"], url)
+
     def test_shipped_config_defaults_to_tcp(self):
         shipped = yaml.safe_load((BRINGUP / "config/clover.yaml").read_text(encoding="utf-8"))
         self.assertEqual(shipped["mavros"]["gcs_bridge"], "tcp")

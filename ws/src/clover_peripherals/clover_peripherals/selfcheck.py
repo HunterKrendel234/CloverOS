@@ -13,7 +13,7 @@ import time
 
 from clover_msgs.msg import LedState, MarkerArray
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
-from mavros_msgs.msg import State, StatusEvent, TimesyncStatus
+from mavros_msgs.msg import OpticalFlowRad, State, StatusEvent, TimesyncStatus
 from rcl_interfaces.srv import GetParameters
 import rclpy
 from rclpy.node import Node
@@ -36,10 +36,13 @@ ESTIMATOR_PARAMS = {
 EKF2_TUNING_PARAMS = ("EKF2_MIN_RNG", "EKF2_RNG_NOISE", "MPC_THR_HOVER")
 ESTIMATOR_GROUP = "SYS_MC_EST_GROUP"
 RANGE_TOPIC = "/rangefinder/range"
+FLOW_TOPIC = "/mavros/px4flow/raw/send"
 VISION_POSE_TOPIC = "/mavros/vision_pose/pose"
 VISION_COV_TOPIC = "/mavros/vision_pose/pose_cov"
 VISION_TOPICS = (VISION_POSE_TOPIC, VISION_COV_TOPIC)
 SAMPLE_WINDOW_SEC = 2.0
+# Diagnostic continuity for the 10 Hz range and timesync streams.
+MAX_SAMPLE_GAP_SEC = 0.5
 POSE_PAIR_MAX_AGE = 0.25
 TIMESYNC_RTT_LIMIT_MS = 10.0  # Matches the MAVROS time plugin's max_rtt_sample.
 MODE_SWITCH_REJECTED = 10503063  # PX4 v1.13.3 commander_modeswitch_not_avail.
@@ -57,30 +60,32 @@ def _range_reading(message: Range) -> float | None:
     return None
 
 
-def _range_samples(
-    samples: deque[tuple[float, Range]], now: float,
-) -> dict[int, tuple[float, float | None]]:
-    unique = {}
-    for received_at, message in samples:
-        stamp = message.header.stamp
-        stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
-        if stamp_ns and now - received_at <= SAMPLE_WINDOW_SEC:
-            unique.setdefault(stamp_ns, (received_at, _range_reading(message)))
-    return unique
+def _recent_series(samples, now: float):
+    """Keep only the uninterrupted tail. A pause requires fresh evidence."""
+    recent = []
+    newer = now
+    for received_at, value in reversed(samples):
+        if now - received_at > SAMPLE_WINDOW_SEC or not 0 <= newer - received_at <= MAX_SAMPLE_GAP_SEC:
+            break
+        recent.append((received_at, value))
+        newer = received_at
+    return recent[::-1]
 
 
-def _sample_rate(samples: dict[int, tuple[float, float | None]]) -> float:
-    if len(samples) < 2:
-        return 0.0
-    first, _ = next(iter(samples.values()))
-    last, _ = next(reversed(samples.values()))
-    return (len(samples) - 1) / (last - first) if last > first else 0.0
+def _age(now: float, received_at: float | None) -> str:
+    return "age unknown" if received_at is None else f"age {now - received_at:.2f} s"
+
+
+def _stamp_ns(message) -> int:
+    stamp = message.header.stamp
+    return stamp.sec * 1_000_000_000 + stamp.nanosec
 
 
 class Selfcheck(Node):
     def __init__(self) -> None:
         super().__init__("clover_selfcheck")
         self.received: set[str] = set()
+        self.last_seen: dict[str, tuple[float, int]] = {}
         self.connected = False
         self.armed = False
         self.mode = ""
@@ -89,7 +94,8 @@ class Selfcheck(Node):
         self.aruco_markers_count: int | None = None
         self.led_effect: str = ""
         self.range_samples: deque[tuple[float, Range]] = deque(maxlen=128)
-        self.rtt_samples: deque[tuple[float, float]] = deque(maxlen=64)
+        self.flow_samples: deque[tuple[float, OpticalFlowRad]] = deque(maxlen=128)
+        self.rtt_samples: deque[tuple[float, TimesyncStatus]] = deque(maxlen=64)
         self.local_pose: tuple[float, PoseStamped] | None = None
         self.vision_pose: tuple[float, PoseStamped | PoseWithCovarianceStamped] | None = None
         self.vision_warned = False
@@ -111,6 +117,7 @@ class Selfcheck(Node):
         self.create_subscription(PoseStamped, VISION_POSE_TOPIC, self._vision_pose, qos_profile_sensor_data)
         self.create_subscription(PoseWithCovarianceStamped, VISION_COV_TOPIC, self._vision_pose, qos_profile_sensor_data)
         self.create_subscription(Range, RANGE_TOPIC, self._range, qos_profile_sensor_data)
+        self.create_subscription(OpticalFlowRad, FLOW_TOPIC, self._flow, qos_profile_sensor_data)
         self.create_subscription(TimesyncStatus, "/mavros/timesync_status", self._timesync, qos_profile_sensor_data)
         self.create_subscription(StatusEvent, "/mavros/status_event", self._status_event, qos_profile_sensor_data)
         self.create_subscription(Image, "/main_camera/image_raw", self._camera, qos_profile_sensor_data)
@@ -118,9 +125,11 @@ class Selfcheck(Node):
         self.create_subscription(MarkerArray, "/aruco_map/map", self._aruco_map, latched_qos)
 
     def _state(self, message: State) -> None:
+        self.last_seen["mavros"] = (time.monotonic(), _stamp_ns(message))
         self.received.add("mavros")
         if self.connected and not message.connected:
             self.received.discard("pose")
+            self.last_seen.pop("pose", None)
             self.local_pose = None
             self.vision_pose = None
             self.vision_warned = False
@@ -140,35 +149,105 @@ class Selfcheck(Node):
     def _range(self, message: Range) -> None:
         self.range_samples.append((time.monotonic(), message))
 
-    def range_status(self, now: float) -> tuple[bool, str]:
-        samples = _range_samples(self.range_samples, now)
-        rate = _sample_rate(samples)
-        detail = f"{RANGE_TOPIC} {rate:.2f} Hz"
-        fresh_count = sum(now - received_at <= SAMPLE_WINDOW_SEC for received_at, _ in self.range_samples)
-        if fresh_count != len(samples):
-            return False, f"duplicate or missing measurement timestamp ({detail})"
-        if not rate:
+    def _flow(self, message: OpticalFlowRad) -> None:
+        self.flow_samples.append((time.monotonic(), message))
+
+    def flow_status(self, now: float, ros_now_ns: int) -> tuple[bool, str] | None:
+        """Report ROS output only. MAVLink forwarding and estimator fusion are separate checks."""
+        if not self.count_publishers(FLOW_TOPIC) and not self.flow_samples:
+            return None
+        samples = _recent_series(self.flow_samples, now)
+        age = _age(now, self.flow_samples[-1][0] if self.flow_samples else None)
+        source = f"{FLOW_TOPIC}, {age}"
+        if len(samples) < 3:
+            return False, f"need three recent flow samples ({source})"
+        threshold = self.params.get("LPE_FLW_QMIN", 1) if self.params.get(ESTIMATOR_GROUP) == 1 else 1
+        previous = 0
+        good = []
+        for received, msg in samples:
+            stamp = _stamp_ns(msg)
+            if stamp <= previous or not 0 < msg.integration_time_us <= 100_000:
+                return False, f"invalid flow stamp or integration time ({source})"
+            latency = (ros_now_ns - stamp) / 1e9 - (now - received)
+            if not -0.05 <= latency <= 0.3:
+                return False, f"capture age at receipt {latency:.3f} s outside window ({source})"
+            previous = stamp
+            if not all(map(math.isfinite, (msg.integrated_x, msg.integrated_y, msg.integrated_xgyro,
+                                          msg.integrated_ygyro, msg.integrated_zgyro))):
+                return False, f"non-finite flow or gyro ({source})"
+            if msg.quality > 0 and msg.quality >= threshold:
+                good.append(received)
+        delay = (ros_now_ns - previous) / 1e9
+        detail = f"{source}, capture age {delay:.3f} s, {len(good)}/{len(samples)} quality >= {threshold:g}"
+        if not -0.05 <= delay <= 0.3:
+            return False, f"flow outside capture window ({detail})"
+        if len(good) < 3 or len(good) * 2 <= len(samples) or now - good[-1] > MAX_SAMPLE_GAP_SEC:
+            return False, f"insufficient recent flow quality ({detail})"
+        return True, detail
+
+    def range_status(self, now: float, ros_now_ns: int | None = None) -> tuple[bool, str]:
+        samples = _recent_series(self.range_samples, now)
+        age = _age(now, self.range_samples[-1][0] if self.range_samples else None)
+        detail = f"{RANGE_TOPIC}, {age}"
+        if len(samples) < 2 or samples[-1][0] <= samples[0][0]:
             return False, f"need two fresh stamped samples ({detail})"
-        if any(value is None for _, value in samples.values()):
+        rate = (len(samples) - 1) / (samples[-1][0] - samples[0][0])
+        detail += f", {rate:.2f} Hz"
+        stamps = [_stamp_ns(message) for _, message in samples]
+        if stamps[0] <= 0 or any(a >= b for a, b in zip(stamps, stamps[1:])):
+            return False, f"duplicate, missing or reversed measurement timestamp ({detail})"
+        if ros_now_ns is not None:
+            for (received, _), stamp in zip(samples, stamps):
+                # Compare elapsed durations, never a monotonic timestamp to a ROS timestamp.
+                delay = (ros_now_ns - stamp) / 1e9 - (now - received)
+                if not -0.05 <= delay <= MAX_SAMPLE_GAP_SEC:
+                    return False, f"measurement age at receipt {delay:.2f} s outside window ({detail})"
+            if (ros_now_ns - stamps[-1]) / 1e9 > MAX_SAMPLE_GAP_SEC:
+                return False, f"stale measurement ({detail})"
+        if any(_range_reading(message) is None for _, message in samples):
             return False, f"invalid reading ({detail})"
-        latest = next(reversed(samples.values()))[1]
+        latest = samples[-1][1].range
         return True, f"{latest:.2f} m, {len(samples)} samples ({detail})"
 
     def _timesync(self, message: TimesyncStatus) -> None:
-        rtt = float(message.round_trip_time_ms)
-        if math.isfinite(rtt) and rtt >= 0.0:
-            self.rtt_samples.append((time.monotonic(), rtt))
+        if self.connected:
+            self.rtt_samples.append((time.monotonic(), message))
 
-    def timesync_status(self, now: float) -> tuple[bool, str]:
-        samples = [rtt for received_at, rtt in self.rtt_samples if now - received_at <= SAMPLE_WINDOW_SEC]
-        if not samples:
-            return False, "no recent /mavros/timesync_status replies"
-        good = sum(rtt < TIMESYNC_RTT_LIMIT_MS for rtt in samples)
+    def timesync_status(self, now: float, ros_now_ns: int) -> tuple[bool, str]:
+        samples = _recent_series(self.rtt_samples, now)
+        age = _age(now, self.rtt_samples[-1][0] if self.rtt_samples else None)
+        source = f"/mavros/timesync_status, {age}"
+        # MAVROS stamps each reply locally. The remote timestamp is in the FCU clock domain.
+        previous = bad_stamps = 0
+        valid, accepted = [], []
+        for received, message in samples:
+            stamp = _stamp_ns(message)
+            latency = (ros_now_ns - stamp) / 1e9 - (now - received)
+            if stamp <= previous or not -0.05 <= latency <= 0.3:
+                bad_stamps += 1
+                continue
+            previous = stamp
+            rtt = message.round_trip_time_ms
+            if math.isfinite(rtt) and rtt >= 0.0:
+                valid.append(rtt)
+                if rtt < TIMESYNC_RTT_LIMIT_MS:
+                    accepted.append((received, stamp))
+        if bad_stamps:
+            source += f", {bad_stamps} stale, repeated or invalid timestamps"
+        if not valid:
+            return False, f"{source}, " + ("no valid RTT" if samples else "no recent replies")
+        good = len(accepted)
         detail = (
-            f"RTT median {median(samples):.2f} ms, max {max(samples):.2f} ms, "
-            f"{good}/{len(samples)} below {TIMESYNC_RTT_LIMIT_MS:g} ms"
+            f"{source}, RTT median {median(valid):.2f} ms, max {max(valid):.2f} ms, "
+            f"{len(samples) - len(valid)} invalid, {good}/{len(samples)} below {TIMESYNC_RTT_LIMIT_MS:g} ms"
         )
-        return good >= 3 and good * 2 > len(samples), detail
+        if good < 3 or good * 2 <= len(samples):
+            return False, f"need at least three good replies and a majority ({detail})"
+        received, stamp = accepted[-1]
+        age = max(now - received, (ros_now_ns - stamp) / 1e9)
+        if age > MAX_SAMPLE_GAP_SEC:
+            return False, f"last good reply age {age:.2f} s ({detail})"
+        return True, detail
 
     def _status_event(self, message: StatusEvent) -> None:
         if message.px4_id == MODE_SWITCH_REJECTED and not self.mode_switch_rejected:
@@ -178,7 +257,10 @@ class Selfcheck(Node):
 
     def _local_pose(self, message: PoseStamped) -> None:
         self.local_pose = (time.monotonic(), message)
-        if math.isfinite(message.pose.position.z):
+        self.last_seen["pose"] = (self.local_pose[0], _stamp_ns(message))
+        p = message.pose.position
+        q = message.pose.orientation
+        if all(map(math.isfinite, (p.x, p.y, p.z, q.x, q.y, q.z, q.w))) and any((q.x, q.y, q.z, q.w)):
             self.received.add("pose")
         else:
             self.received.discard("pose")
@@ -189,14 +271,24 @@ class Selfcheck(Node):
         self._warn_vision_z()
 
     def vision_enabled(self) -> bool:
-        return any(self.count_publishers(topic) for topic in VISION_TOPICS)
+        # force_init advertises an output even with no map or external pose source.
+        outputs = [info for topic in VISION_TOPICS for info in self.get_publishers_info_by_topic(topic)]
+        if not outputs or any(info.node_name != "vpe_publisher" for info in outputs):
+            return bool(outputs)
+        return (any(self.count_publishers(topic) for topic in ("/vpe_publisher/pose", "/vpe_publisher/pose_cov"))
+                or any(info.node_name == "vpe_publisher"
+                       for info in self.get_subscriptions_info_by_topic("/aruco_map/pose")))
 
     def vision_z_status(self, now: float) -> tuple[bool, str] | None:
-        if self.local_pose is None or self.vision_pose is None:
+        if self.local_pose is None or self.vision_pose is None or not self.vision_enabled():
             return None
         local_at, local = self.local_pose
         vision_at, vision = self.vision_pose
         if now - min(local_at, vision_at) > POSE_PAIR_MAX_AGE:
+            return None
+        ros_now_ns = self.get_clock().now().nanoseconds
+        if any(_stamp_ns(msg) <= 0 or not -0.05 <= (ros_now_ns - _stamp_ns(msg)) / 1e9 <= POSE_PAIR_MAX_AGE
+               for msg in (local, vision)):
             return None
         if not local.header.frame_id or local.header.frame_id != vision.header.frame_id:
             return False, f"frame mismatch ({local.header.frame_id!r} vs {vision.header.frame_id!r})"
@@ -257,8 +349,32 @@ class Selfcheck(Node):
             self.next_param_request = now + 2.0
 
     def _camera(self, message: Image) -> None:
-        self.received.add("camera")
+        self.last_seen["camera"] = (time.monotonic(), _stamp_ns(message))
         self.camera_size = (int(message.width), int(message.height))
+        pixel_bytes = {"bgr8": 3, "rgb8": 3, "bgra8": 4, "rgba8": 4, "mono16": 2}.get(message.encoding, 1)
+        if (min(self.camera_size) > 0 and message.step >= message.width * pixel_bytes
+                and len(message.data) == message.height * message.step):
+            self.received.add("camera")
+        else:
+            self.received.discard("camera")
+
+    def stream_status(self, name: str, now: float, ros_now_ns: int) -> tuple[bool, str]:
+        topic = {"mavros": "/mavros/state", "pose": "/mavros/local_position/pose",
+                 "camera": "/main_camera/image_raw"}[name]
+        if name not in self.last_seen:
+            return False, f"no data on {topic}, age unknown"
+        received, stamp = self.last_seen[name]
+        delay = (ros_now_ns - stamp) / 1e9
+        detail = f"{topic}, receipt {_age(now, received)}, stamp age {delay:.2f} s"
+        if stamp <= 0 or not -0.05 <= delay <= SAMPLE_WINDOW_SEC or now - received > SAMPLE_WINDOW_SEC:
+            return False, f"stale or invalid timestamp ({detail})"
+        if name == "mavros" and not self.connected:
+            return False, f"FCU disconnected ({detail})"
+        if name == "pose" and name not in self.received:
+            return False, f"invalid local pose ({detail})"
+        if name == "camera" and (name not in self.received or not self.camera_size or min(self.camera_size) <= 0):
+            return False, f"empty or malformed frame ({detail})"
+        return True, detail
 
     def _led(self, message: LedState) -> None:
         self.received.add("led")
@@ -367,45 +483,53 @@ def main(args: list[str] | None = None) -> int:
             node.poll_parameters(now)
             if not (node.connected and required.issubset(node.received)):
                 continue
-            if node.missing_parameters() or not node.timesync_status(now)[0]:
+            ros_now_ns = node.get_clock().now().nanoseconds
+            if not all(node.stream_status(name, now, ros_now_ns)[0] for name in required - {"led"}):
                 continue
-            if not parsed.skip_rangefinder and not node.range_status(now)[0]:
+            if node.missing_parameters() or not node.timesync_status(now, ros_now_ns)[0]:
+                continue
+            if not parsed.skip_rangefinder and not node.range_status(now, ros_now_ns)[0]:
                 continue
             if node.vision_enabled() and node.vision_z_status(now) is None:
                 continue
             break
 
         now = time.monotonic()
-        fcu_ok = "mavros" in node.received and node.connected
-        report(
-            fcu_ok,
-            "FCU",
-            f"connected ({node.mode or 'unknown'}, {'armed' if node.armed else 'disarmed'})"
-            if fcu_ok
-            else ("MAVROS active, FCU disconnected" if "mavros" in node.received else "no /mavros/state"),
-        )
-        pose_ok = ("pose" in node.received and node.local_pose is not None
-                   and now - node.local_pose[0] <= SAMPLE_WINDOW_SEC)
-        report(pose_ok, "Local pose", "receiving /mavros/local_position/pose" if pose_ok else "no recent finite pose")
+        ros_now_ns = node.get_clock().now().nanoseconds
+        fcu_ok, fcu_detail = node.stream_status("mavros", now, ros_now_ns)
+        if fcu_ok:
+            fcu_detail += f", connected ({node.mode or 'unknown'}, {'armed' if node.armed else 'disarmed'})"
+        report(fcu_ok, "FCU", fcu_detail)
+        pose_ok, pose_detail = node.stream_status("pose", now, ros_now_ns)
+        report(pose_ok, "Local pose", pose_detail)
         estimator_ok = _report_estimator(node.params)
-        timesync_ok, timesync_detail = node.timesync_status(now)
+        timesync_ok, timesync_detail = node.timesync_status(now, ros_now_ns)
         report(timesync_ok, "Timesync", timesync_detail)
         if node.battery_voltage is not None:
             report(node.battery_voltage >= 10.5, "Battery", f"{node.battery_voltage:.2f} V", warn_only=True)
-        cam_ok = "camera" in node.received
-        cam_detail = f"{node.camera_size[0]}x{node.camera_size[1]}" if node.camera_size else "no frames on /main_camera/image_raw"
-        report(cam_ok, "Camera", cam_detail, warn_only=parsed.skip_camera)
-        rng_ok, rng_detail = node.range_status(now)
-        report(rng_ok, "Rangefinder", rng_detail, warn_only=parsed.skip_rangefinder)
+        cam_ok, cam_detail = node.stream_status("camera", now, ros_now_ns)
+        if node.camera_size:
+            cam_detail += f", {node.camera_size[0]}x{node.camera_size[1]}"
+        if not parsed.skip_camera:
+            report(cam_ok, "Camera", cam_detail)
+            flow = node.flow_status(now, ros_now_ns)
+            if flow is not None:
+                report(flow[0], "Optical flow (ROS)", flow[1], warn_only=True)
+        rng_ok, rng_detail = node.range_status(now, ros_now_ns)
+        if not parsed.skip_rangefinder:
+            report(rng_ok, "Rangefinder", rng_detail)
         led_ok = "led" in node.received
-        report(led_ok, "LED", f"active ({node.led_effect})" if led_ok else "no /led/state", warn_only=parsed.skip_led)
+        if not parsed.skip_led:
+            report(led_ok, "LED", f"active ({node.led_effect})" if led_ok else "no /led/state")
         if node.aruco_markers_count is not None:
             report(node.aruco_markers_count > 0, "ArUco map", f"{node.aruco_markers_count} markers loaded", warn_only=True)
         vision = node.vision_z_status(now)
         if vision is not None and (vision[0] or not node.vision_warned):
             report(vision[0], "VPE Z", vision[1], warn_only=True)
         elif vision is None and node.vision_enabled():
-            report(False, "VPE Z", "no recent pair of local and vision poses", warn_only=True)
+            age = _age(now, node.vision_pose[0] if node.vision_pose else None)
+            report(False, "VPE Z", f"no recent pose pair ({pose_detail}, /mavros/vision_pose {age})",
+                   warn_only=True)
         _report_cpu_status()
 
         preflight_ok = all((fcu_ok, pose_ok, estimator_ok, timesync_ok,

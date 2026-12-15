@@ -89,7 +89,7 @@ class Animation:
         except OSError as exc:
             self.state = f"File {self.filepath} can't be opened: {exc}"
             return
-        except (ValueError, TypeError) as exc:
+        except (csv.Error, ValueError, TypeError) as exc:
             self.state = f"Can't parse animation CSV: {exc}"
             return
         if not self.original_frames:
@@ -280,6 +280,8 @@ class Animation:
             try:
                 ground_height = current_height if ground == "current" else float(ground)
             except (ValueError, TypeError):
+                return "error in [ANIMATION] ground_level parameter"
+            if not math.isfinite(ground_height):
                 return "error in [ANIMATION] ground_level parameter"
             min_z = self.output_frames_min_z if configured == "fly" else self.output_frames_takeoff_min_z
             if state != "ACTIVE" and ground_height - 0.2 > min_z:

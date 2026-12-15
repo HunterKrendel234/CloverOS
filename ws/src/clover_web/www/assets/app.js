@@ -122,16 +122,7 @@
       logs: "Логи",
     };
     byId("page-title").textContent = titles[page] || "Обзор";
-    for (const group of ["overview", "images"]) {
-      const image = byId(group + "-stream");
-      if (page === group && image.dataset.loaded !== "true") {
-        const selected = document.querySelector('[data-stream-group="' + group + '"] .stream-tab.active');
-        if (selected) setStream(group, selected.dataset.topic);
-      } else if (page !== group && image.dataset.loaded === "true") {
-        image.removeAttribute("src");
-        image.dataset.loaded = "false";
-      }
-    }
+    syncStreams();
     const terminal = document.querySelector("#page-terminal iframe");
     if (page === "terminal" && !terminal.hasAttribute("src")) terminal.src = terminalUrl(terminal.dataset.src);
     if (page === "visualization") requestAnimationFrame(resizeScene);
@@ -153,7 +144,22 @@
   }
   window.addEventListener("hashchange", routeFromHash);
 
+  function syncStreams() {
+    for (const group of ["overview", "images"]) {
+      const image = byId(group + "-stream");
+      const visible = !document.hidden && state.page === group;
+      if (visible && image.dataset.loaded !== "true") {
+        const selected = document.querySelector('[data-stream-group="' + group + '"] .stream-tab.active');
+        if (selected) setStream(group, selected.dataset.topic);
+      } else if (!visible && image.dataset.loaded === "true") {
+        image.removeAttribute("src");
+        image.dataset.loaded = "false";
+      }
+    }
+  }
+
   function setStream(group, topic) {
+    if (document.hidden || state.page !== group) return;
     const isOverview = group === "overview";
     const image = byId(isOverview ? "overview-stream" : "images-stream");
     const name = byId(isOverview ? "overview-stream-name" : "images-stream-name");
@@ -1457,6 +1463,7 @@ ${JSON.stringify(data.message, null, 2)}` : `${data.type}
   applyTheme(themeRoot.dataset.theme);
   document.addEventListener("visibilitychange", () => {
     reportStatusVisibility();
+    syncStreams();
     syncPoseView();
     if (document.hidden) {
       stopTopicPreview();

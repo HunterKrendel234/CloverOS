@@ -53,7 +53,6 @@ class _CompatRuntime:
             if self._node is not None and not self._shutdown_event.is_set():
                 return self._node
 
-            self._shutdown_event.clear()
             if not rclpy.ok():
                 rclpy.init(args=None)
 
@@ -63,8 +62,10 @@ class _CompatRuntime:
             self._node = Node(node_name)
             self._executor = MultiThreadedExecutor(num_threads=4)
             self._executor.add_node(self._node)
+            self._shutdown_event.clear()
             self._spin_thread = threading.Thread(
                 target=self._spin_loop,
+                args=(self._executor, self._node),
                 name=f"clover-compat-{node_name}",
                 daemon=True,
             )
@@ -77,19 +78,28 @@ class _CompatRuntime:
                 self._atexit_registered = True
             return self._node
 
-    def _spin_loop(self) -> None:
+    def _spin_loop(self, executor: Any, node: Any) -> None:
         import rclpy
 
-        while not self._shutdown_event.is_set() and rclpy.ok():
-            try:
-                if self._executor is not None:
-                    self._executor.spin_once(timeout_sec=0.05)
-                else:
+        try:
+            while executor is self._executor and not self._shutdown_event.is_set() and rclpy.ok():
+                try:
+                    executor.spin_once(timeout_sec=0.05)
+                except Exception:
+                    if self._shutdown_event.is_set() or not rclpy.ok():
+                        break
                     time.sleep(0.05)
+        finally:
+            # Retire only this session, outside the runtime lock. A callback may
+            # already be starting a new session while spin_once returns.
+            try:
+                executor.shutdown(timeout_sec=1.0)
             except Exception:
-                if self._shutdown_event.is_set() or not rclpy.ok():
-                    break
-                time.sleep(0.05)
+                pass
+            try:
+                node.destroy_node()
+            except Exception:
+                pass
 
     def _install_signal_handlers(self) -> None:
         if threading.current_thread() is not threading.main_thread():
@@ -114,7 +124,11 @@ class _CompatRuntime:
 
     def ensure_node(self) -> Any:
         with self._lock:
-            if self._node is None or self._shutdown_event.is_set():
+            if self._shutdown_event.is_set():
+                # Only an explicit init_node may start a new session.
+                from rospy import ROSInterruptException
+                raise ROSInterruptException("ROS shutdown")
+            if self._node is None:
                 return self.init_node("clover_compat", anonymous=True)
             return self._node
 
@@ -155,25 +169,13 @@ class _CompatRuntime:
     def shutdown(self) -> None:
         self.signal_shutdown("process exit")
         with self._lock:
-            executor = self._executor
-            node = self._node
             thread = self._spin_thread
             self._executor = None
             self._node = None
             self._spin_thread = None
 
-        if executor is not None:
-            try:
-                executor.shutdown(timeout_sec=1.0)
-            except Exception:
-                pass
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=1.0)
-        if node is not None:
-            try:
-                node.destroy_node()
-            except Exception:
-                pass
         try:
             import rclpy
             if rclpy.ok():

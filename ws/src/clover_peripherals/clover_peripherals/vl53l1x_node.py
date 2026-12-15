@@ -213,6 +213,7 @@ class VL53L1XNode(Node):
                         continue
                     last_ready = time.monotonic()
                 try:
+                    read_started = time.monotonic()
                     sample = self._read_measurement(api)
                     sampled_at = time.monotonic()
                     if sample is None and sampled_at - last_ready > self._read_timeout:
@@ -224,7 +225,13 @@ class VL53L1XNode(Node):
                     continue
                 if sample is not None:
                     last_ready = sampled_at
-                    self._queue_sample(sampled_at, *sample)
+                    # A blocked I²C read can return an old result. Do not give it a
+                    # fresh ROS stamp on either the flight or the ground channel.
+                    elapsed = sampled_at - read_started
+                    if elapsed > self._read_timeout:
+                        self._log_error(f"VL53L1X sample skipped: read took {elapsed:.3f} s")
+                    else:
+                        self._queue_sample(sampled_at, *sample)
                 self._stop.wait(0.01)
         finally:
             self._close_sensor()

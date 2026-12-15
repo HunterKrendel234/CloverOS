@@ -58,9 +58,9 @@ def _valid_position(telemetry: Any) -> bool:
 
 def _require_service_success(response: Any, action: str) -> None:
     if response is None:
-        raise RuntimeError(f"{action} failed: no service response")
+        raise RuntimeError(f"No service response ({action})")
     if not response.success:
-        raise RuntimeError(f"{action} failed: {response.message or 'request rejected'}")
+        raise RuntimeError(f"{response.message or 'Request rejected'} ({action})")
 
 
 def _quaternion(roll: float, pitch: float, yaw: float) -> tuple[float, float, float, float]:
@@ -82,22 +82,36 @@ class SequenceRunner:
         self._thread: threading.Thread | None = None
         self._frames: list[Frame] = []
         self._next_at = 0.0
+        self._stop_count = 0
         self._cancelled = False
         self._paused = False
         self._closed = False
         self.last_task = "No task"
 
-    def start(self, frames: list[Frame], start_at: float) -> None:
+    @property
+    def stop_count(self) -> int:
+        with self._condition:
+            return self._stop_count
+
+    def start(self, frames: list[Frame], start_at: float, *, stop_count: int | None = None) -> None:
         if not math.isfinite(start_at):
             raise ValueError("Animation start time must be finite")
+        if stop_count is None:
+            stop_count = self.stop_count
         self.stop(wait=True)
         with self._condition:
             if self._closed:
+                return
+            # Only our stop above is expected. A stop during telemetry or join
+            # invalidates this start even when OFFBOARD has already returned.
+            if self._stop_count != stop_count + 1:
+                LOG.warning("Discarded a show start interrupted during preparation")
                 return
             self._frames = list(frames)
             self._next_at = start_at
             self._cancelled = False
             self._paused = False
+            self.last_task = "No task"
             self._thread = threading.Thread(target=self._run, name="clever-show-animation", daemon=True)
             self._thread.start()
 
@@ -108,6 +122,7 @@ class SequenceRunner:
 
     def stop(self, *, wait: bool = False, close: bool = False) -> None:
         with self._condition:
+            self._stop_count += 1
             self._cancelled = True
             self._closed |= close
             self._condition.notify_all()
@@ -130,6 +145,7 @@ class SequenceRunner:
             self._condition.notify_all()
 
     def _run(self) -> None:
+        failure = None
         try:
             for frame in self._frames:
                 with self._condition:
@@ -148,11 +164,16 @@ class SequenceRunner:
                     self._next_at += frame.delay
                     self.last_task = frame.action
                 self._execute(frame)
-        except Exception:
+        except Exception as exc:
+            failure = f"Error {frame.action} #{frame.number}: {exc}"
             LOG.exception("Animation frame %s failed", frame.number)
         finally:
             with self._condition:
-                self.last_task = "No task"
+                # The server polls last_task. Keep the failure visible until the next run.
+                self._frames.clear()
+                if failure:
+                    self._cancelled = True
+                self.last_task = failure or "No task"
 
 
 class CloverShowNode(Node):
@@ -202,13 +223,17 @@ class CloverShowNode(Node):
     def _state_callback(self, message: State) -> None:
         self.fcu_state = message
         self._state_received = time.monotonic()
-        if self._landing:
-            return
-        if message.connected and message.armed and message.mode == "OFFBOARD":
-            self._offboard_seen = True
-        elif self._offboard_seen or not message.connected:
+        offboard = message.connected and message.armed and message.mode == "OFFBOARD"
+        if not message.connected:
             self.runner.stop()
-            self._offboard_seen = False
+        elif self._landing:
+            # OFFBOARD may continue until AUTO.LAND, but returning to it after
+            # another mode or a disarm must not resume a pending landing.
+            if message.armed and message.mode != "AUTO.LAND" and not (self._offboard_seen and offboard):
+                self.runner.stop()
+        elif self._offboard_seen and not offboard:
+            self.runner.stop()
+        self._offboard_seen = offboard
 
     def _emergency_callback(self, message: Bool) -> None:
         self._emergency = message.data
@@ -473,7 +498,6 @@ class CloverShowNode(Node):
             return
         if state.armed and state.mode != "OFFBOARD":
             raise RuntimeError("FCU left OFFBOARD")
-        self._landing = False
         if frame.action == "takeoff":
             self.takeoff(self.config.flight_takeoff_height, frame_id)
             return
@@ -486,7 +510,7 @@ class CloverShowNode(Node):
                 raise ValueError("Invalid animation pose")
             response = self.control.set_position(x=frame.x, y=frame.y, z=frame.z, yaw=frame.yaw,
                                                  frame_id=frame_id, auto_arm=frame.action == "arm")
-            _require_service_success(response, "Animation set_position")
+            _require_service_success(response, "set_position")
         if use_leds and not self.runner.cancelled:
             self.control.set_led("fill", *frame.get_color())
 
@@ -545,19 +569,20 @@ class CloverShowNode(Node):
 
     def land(self, use_leds: bool = True) -> None:
         self._landing = True
-        self._offboard_seen = False
-        if use_leds:
-            self.control.set_led("blink_fast", 255, 0, 0)
         try:
+            if use_leds:
+                self.control.set_led("blink_fast", 255, 0, 0)
+            state = self.connected_state()
             if self.runner.cancelled:
                 return
-            state = self.connected_state()
             if not state:
                 raise RuntimeError("FCU telemetry is disconnected or stale before landing")
             if not state.armed:
                 return
             landing_seen = state.mode == "AUTO.LAND"
-            if state.mode != "AUTO.LAND":
+            if not landing_seen:
+                if state.mode != "OFFBOARD":
+                    raise RuntimeError(f"FCU left OFFBOARD before landing (mode: {state.mode})")
                 response = self.control.trigger("land")
                 _require_service_success(response, "/land")
             deadline = time.monotonic() + self.config.flight_land_timeout
@@ -576,6 +601,7 @@ class CloverShowNode(Node):
                     raise RuntimeError(f"FCU left AUTO.LAND while armed (mode: {state.mode})")
                 time.sleep(min(0.1, remaining))
         finally:
+            self._landing = False
             if use_leds and not self.runner.cancelled:
                 self.control.set_led("fill", 0, 0, 0)
 
@@ -917,7 +943,7 @@ class ShowNetworkClient:
                 self.node.control.set_led("fill", kwargs.get("red", 0), kwargs.get("green", 0), kwargs.get("blue", 0))
             elif action == "takeoff":
                 self._queue_takeoff(Frame(0, 0, 0, self.config.flight_takeoff_height, math.nan,
-                                          0, 255, 0, 0, "takeoff"))
+                                          0, 255, 0, 0, "takeoff"), self.node.runner.stop_count)
             elif action == "takeoff_z":
                 self._takeoff_z(float(kwargs["z"]))
             elif action == "land":
@@ -958,6 +984,7 @@ class ShowNetworkClient:
             self.node.get_logger().error(f"Invalid {action} command: {exc}")
 
     def _start_animation(self, start_time: float) -> None:
+        stop_count = self.node.runner.stop_count
         if self.node.animation.state != "OK":
             self.node.get_logger().error(f"start: bad animation state: {self.node.animation.state}")
             return
@@ -973,17 +1000,19 @@ class ShowNetworkClient:
             return
         if self.config.led_use:
             frames = [*frames, replace(frames[-1], red=0, green=0, blue=0, delay=0, action="led_off")]
-        self.node.runner.start(frames, start_time)
+        self.node.runner.start(frames, start_time, stop_count=stop_count)
 
     def _takeoff_z(self, z: float) -> None:
+        stop_count = self.node.runner.stop_count
         telemetry = self.node.control.get_telemetry(str(self.config.flight_frame_id))
         if _valid_position(telemetry) and math.isfinite(z):
-            self._queue_takeoff(Frame(0, telemetry.x, telemetry.y, z, math.nan, 0, 255, 0, 0, "reach_arm"))
+            self._queue_takeoff(Frame(0, telemetry.x, telemetry.y, z, math.nan, 0, 255, 0, 0, "reach_arm"),
+                                stop_count)
 
-    def _queue_takeoff(self, frame: Frame) -> None:
+    def _queue_takeoff(self, frame: Frame, stop_count: int) -> None:
         state = self.node.connected_state()
         if state and not self.node._emergency and (not state.armed or state.mode == "OFFBOARD"):
-            self.node.runner.start([frame], time.time())
+            self.node.runner.start([frame], time.time(), stop_count=stop_count)
 
     def _move_animation_start(self) -> None:
         telemetry = self.node.control.get_telemetry(str(self.config.flight_frame_id))

@@ -534,8 +534,9 @@ private:
     clover_msgs::srv::GetTelemetry::Response & response)
   {
     const rclcpp::Time latest(0, 0, get_clock()->get_clock_type());
-    const std::string frame_id = request.frame_id.empty() ? local_frame_ : request.frame_id;
-    response.frame_id = frame_id;
+    response.frame_id = request.frame_id.empty() ? local_frame_ : request.frame_id;
+    const bool relative_to_target = !target_frame_.empty() && response.frame_id == target_frame_;
+    const auto & frame_id = relative_to_target ? local_frame_ : response.frame_id;
     response.x = response.y = response.z = NAN;
     response.lat = response.lon = response.alt = NAN;
     response.vx = response.vy = response.vz = NAN;
@@ -562,6 +563,10 @@ private:
       response.mode = state.mode;
     }
 
+    // TF's latest common time can predate the new goal when the FCU pose lags.
+    // Resolve both measurements in the local frame, then use one current goal.
+    std::optional<TransformStamped> pose;
+    std::optional<Vector3Stamped> linear;
     try {
       if (!tf_buffer_.canTransform(frame_id, fcu_frame_, latest)) {
         wait_transform(frame_id, fcu_frame_, latest, telemetry_transform_timeout_);
@@ -573,14 +578,7 @@ private:
       {
         throw tf2::ExtrapolationException("Telemetry transform is stale");
       }
-      response.x = transform.transform.translation.x;
-      response.y = transform.transform.translation.y;
-      response.z = transform.transform.translation.z;
-      double yaw, pitch, roll;
-      tf2::getEulerYPR(transform.transform.rotation, yaw, pitch, roll);
-      response.yaw = static_cast<float>(yaw);
-      response.pitch = static_cast<float>(pitch);
-      response.roll = static_cast<float>(roll);
+      pose = std::move(transform);
     } catch (const tf2::TransformException & error) {
       RCLCPP_DEBUG(get_logger(), "%s", error.what());
     }
@@ -597,10 +595,7 @@ private:
             wait_transform(frame_id, input.header.frame_id, latest, telemetry_transform_timeout_);
           }
         }
-        auto output = tf_buffer_.transform(input, frame_id);
-        response.vx = output.vector.x;
-        response.vy = output.vector.y;
-        response.vz = output.vector.z;
+        linear = tf_buffer_.transform(input, frame_id);
       } catch (const tf2::TransformException &) {
       }
       response.yaw_rate = velocity.twist.angular.z;
@@ -617,6 +612,42 @@ private:
       if (!battery.cell_voltage.empty()) {
         response.cell_voltage = battery.cell_voltage[0];
       }
+    }
+    if (relative_to_target) {
+      tf2::Transform local_from_target;
+      {
+        std::lock_guard<std::recursive_mutex> lock(control_mutex_);
+        if (!target_active_ || timed_out(target_tf_, local_position_timeout_)) {
+          return;
+        }
+        tf2::fromMsg(target_tf_.transform, local_from_target);
+      }
+      const auto target_from_local = local_from_target.inverse();
+      if (pose) {
+        tf2::Transform local_from_fcu;
+        tf2::fromMsg(pose->transform, local_from_fcu);
+        pose->transform = tf2::toMsg(target_from_local * local_from_fcu);
+      }
+      if (linear) {
+        tf2::Vector3 velocity_local;
+        tf2::fromMsg(linear->vector, velocity_local);
+        linear->vector = tf2::toMsg(target_from_local.getBasis() * velocity_local);
+      }
+    }
+    if (pose) {
+      response.x = pose->transform.translation.x;
+      response.y = pose->transform.translation.y;
+      response.z = pose->transform.translation.z;
+      double yaw, pitch, roll;
+      tf2::getEulerYPR(pose->transform.rotation, yaw, pitch, roll);
+      response.yaw = static_cast<float>(yaw);
+      response.pitch = static_cast<float>(pitch);
+      response.roll = static_cast<float>(roll);
+    }
+    if (linear) {
+      response.vx = linear->vector.x;
+      response.vy = linear->vector.y;
+      response.vz = linear->vector.z;
     }
   }
 
@@ -910,7 +941,8 @@ private:
 
     if (yaw_type_ == YAW_ANGLE) {
       try {
-        yaw_local_ = transform_yaw(setpoint_yaw_, yaw_frame_id_, local_frame_, {});
+        yaw_local_ = transform_yaw(
+          setpoint_yaw_, yaw_frame_id_, local_frame_, builtin_interfaces::msg::Time{});
         yaw_local_valid_ = true;
       } catch (const tf2::TransformException & error) {
         RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 10000,
@@ -1369,7 +1401,8 @@ private:
       }
       std::optional<float> next_local_yaw;
       if (next_yaw_type == YAW_ANGLE && (position_control || next_type == VELOCITY)) {
-        next_local_yaw = transform_yaw(next_yaw, next_yaw_frame, local_frame_, {});
+        next_local_yaw = transform_yaw(
+          next_yaw, next_yaw_frame, local_frame_, builtin_interfaces::msg::Time{});
       }
 
       const auto current_state = check_state();

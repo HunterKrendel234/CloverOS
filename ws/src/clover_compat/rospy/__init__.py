@@ -339,6 +339,7 @@ _TRANSIENT_LOCAL_TOPICS = {
     "/aruco_map/map",
     "/aruco_map/image",
     "/led/state",
+    "/simple_offboard/state",
     "/simple_offboard/target",
     "/autocalib/status",
     "/tf_static",
@@ -536,6 +537,27 @@ class _CompatParamResponse:
         self.value = _CompatParamValue(integer=integer, real=real)
 
 
+def _wait_deadline(timeout: float | Duration | None) -> float | None:
+    if timeout is None:
+        return None
+    sec = timeout.to_sec() if isinstance(timeout, Duration) else float(timeout)
+    if not math.isfinite(sec):
+        raise ValueError("Timeout must be finite or None")
+    return _pytime.monotonic() + sec
+
+
+def _wait_for_service(name: str, ready: Callable[[], bool], timeout: float | Duration | None) -> None:
+    deadline = _wait_deadline(timeout)
+    while not is_shutdown():
+        if ready():
+            return
+        remaining = 0.05 if deadline is None else deadline - _pytime.monotonic()
+        if remaining <= 0.0:
+            raise ROSException(f"timeout exceeded while waiting for service {name}")
+        RUNTIME.wait_event(min(remaining, 0.05))
+    raise ROSInterruptException(f"ROS shutdown while waiting for service {name}")
+
+
 class ServiceProxy:
     """ROS 1 rospy.ServiceProxy over rclpy with numeric coercion & MAVROS 2 param bridging."""
 
@@ -549,6 +571,8 @@ class ServiceProxy:
         del persistent, headers
         self.resolved_name = _normalize_service(name)
         self.service_class = service_class
+        if is_shutdown():
+            raise ROSInterruptException(f"ROS shutdown before calling [{self.resolved_name}]")
         self._node = RUNTIME.ensure_node()
         self._client: Any = None
         self._mode = "standard"
@@ -571,14 +595,7 @@ class ServiceProxy:
             )
 
     def wait_for_service(self, timeout: float | Duration | None = None) -> None:
-        sec = timeout.to_sec() if isinstance(timeout, Duration) else (None if timeout is None else float(timeout))
-        if sec is None:
-            while not is_shutdown():
-                if self._client.wait_for_service(timeout_sec=0.5):
-                    return
-            raise ROSInterruptException("ROS shutdown while waiting for service")
-        if not self._client.wait_for_service(timeout_sec=sec):
-            raise ROSException(f"timeout exceeded while waiting for service {self.resolved_name}")
+        _wait_for_service(self.resolved_name, self._client.service_is_ready, timeout)
 
     def _call_future(self, request: Any, timeout: float = 15.0) -> Any:
         client = self._client
@@ -721,22 +738,20 @@ class Service:
 
 
 def wait_for_service(service: str, timeout: float | Duration | None = None) -> None:
-    node = RUNTIME.ensure_node()
     resolved = _normalize_service(service)
-    sec = timeout.to_sec() if isinstance(timeout, Duration) else (None if timeout is None else float(timeout))
-    deadline = None if sec is None else _pytime.monotonic() + sec
-    while not is_shutdown():
+
+    def ready() -> bool:
+        node = RUNTIME.ensure_node()
         names = {name for name, _types in node.get_service_names_and_types()}
-        if resolved in names or (resolved == "/mavros/param/get" and "/mavros/param/get_parameters" in names):
-            return
-        if deadline is not None and _pytime.monotonic() >= deadline:
-            raise ROSException(f"timeout exceeded while waiting for service {resolved}")
-        _pytime.sleep(0.05)
-    raise ROSInterruptException("ROS shutdown while waiting for service")
+        return resolved in names or (resolved == "/mavros/param/get" and "/mavros/param/get_parameters" in names)
+
+    _wait_for_service(resolved, ready, timeout)
 
 
 def wait_for_message(topic: str, topic_type: type, timeout: float | Duration | None = None) -> Any:
-    sec = timeout.to_sec() if isinstance(timeout, Duration) else (None if timeout is None else float(timeout))
+    if is_shutdown():
+        raise ROSInterruptException(f"ROS shutdown while waiting for message on {topic}")
+    deadline = _wait_deadline(timeout)
     event = threading.Event()
     box: list[Any] = []
 
@@ -747,9 +762,15 @@ def wait_for_message(topic: str, topic_type: type, timeout: float | Duration | N
 
     sub = Subscriber(topic, topic_type, _cb)
     try:
-        if not event.wait(sec):
-            raise ROSException(f"timeout exceeded while waiting for message on topic {topic}")
-        return box[0]
+        with RUNTIME.wake_on_shutdown(event):
+            while not is_shutdown():
+                if box:
+                    return box[0]
+                remaining = 0.05 if deadline is None else deadline - _pytime.monotonic()
+                if remaining <= 0.0:
+                    raise ROSException(f"timeout exceeded while waiting for message on topic {topic}")
+                event.wait(min(remaining, 0.05))
+        raise ROSInterruptException(f"ROS shutdown while waiting for message on {topic}")
     finally:
         sub.unregister()
 

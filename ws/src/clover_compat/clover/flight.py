@@ -44,6 +44,8 @@ def navigate_wait(
     """Request a waypoint and wait for arrival in armed OFFBOARD."""
     if not math.isfinite(timeout_sec) or timeout_sec <= 0.0:
         raise ValueError("Arrival timeout must be finite and positive")
+    if not math.isfinite(tolerance) or tolerance <= 0.0:
+        raise ValueError("Arrival tolerance must be finite and positive")
     proxy = rospy.ServiceProxy("navigate", Navigate)
     try:
         response = proxy(x=x, y=y, z=z, yaw=yaw, speed=speed, frame_id=frame_id, auto_arm=auto_arm)

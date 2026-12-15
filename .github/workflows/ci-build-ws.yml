@@ -116,3 +116,6 @@ jobs:
           export CYCLONEDDS_URI="file://$PWD/install/clover_bringup/share/clover_bringup/config/cyclonedds.xml"
           python3 src/clover_bringup/tests/check_graph.py
           python3 src/clover_bringup/tests/check_graph.py --pose-cov
+          ROS_DOMAIN_ID=60 python3 src/clover_bringup/tests/check_camera.py
+          ROS_DOMAIN_ID=62 python3 src/clover_bringup/tests/check_offboard.py
+          ROS_DOMAIN_ID=63 python3 src/clover_bringup/tests/check_vision_clock.py

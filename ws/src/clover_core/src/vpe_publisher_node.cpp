@@ -27,6 +27,8 @@
 #include <tf2_ros/static_transform_broadcaster.hpp>
 #include <tf2_ros/transform_listener.hpp>
 
+#include "vision_timing.hpp"
+
 using namespace std::chrono_literals;
 
 namespace clover_core
@@ -124,19 +126,22 @@ public:
       local_position_sub_ = create_subscription<geometry_msgs::msg::PoseStamped>(
         "/mavros/local_position/pose", qos,
         [this](geometry_msgs::msg::PoseStamped::ConstSharedPtr message) {
+          if (message->header.stamp.sec < 0) {
+            return;
+          }
           const rclcpp::Time stamp(message->header.stamp, get_clock()->get_clock_type());
-          const auto age = (now() - stamp).seconds();
           const auto & p = message->pose.position;
           tf2::Quaternion rotation;
           tf2::fromMsg(message->pose.orientation, rotation);
-          if (message->header.frame_id != local_frame_id_ || stamp.nanoseconds() == 0 ||
-            age < -0.05 || age > max_pose_age_sec ||
+          if (message->header.frame_id != local_frame_id_ ||
             !std::isfinite(tf2::Vector3(p.x, p.y, p.z).length2()) || !normalize_rotation(rotation))
           {
             return;
           }
           std::lock_guard<std::mutex> lock(mutex_);
-          if (!fcu_connection_fresh(now()) || stamp <= fcu_epoch_start_ ||
+          const auto current = observe_clock();
+          if (!fresh_vision_stamp(stamp.nanoseconds(), current.nanoseconds()) ||
+            !fcu_connection_fresh(current) || stamp <= fcu_epoch_start_ ||
             (!local_poses_.empty() && stamp <= local_poses_.back().stamp))
           {
             return;
@@ -157,22 +162,36 @@ public:
         "/mavros/state", rclcpp::SensorDataQoS(),
         [this](mavros_msgs::msg::State::ConstSharedPtr message) {
           std::lock_guard<std::mutex> lock(mutex_);
+          if (message->armed && zero_timer_) {
+            zero_timer_->cancel();
+          }
+          if (message->header.stamp.sec < 0) {
+            fcu_state_.connected = false;
+            return;
+          }
+          const auto current = observe_clock();
           const rclcpp::Time stamp(message->header.stamp, get_clock()->get_clock_type());
           const rclcpp::Time previous(fcu_state_.header.stamp, get_clock()->get_clock_type());
+          if (stamp > current) {
+            // A future heartbeat is unusable, and must not block a subsequent fresh one.
+            fcu_state_.connected = false;
+            return;
+          }
           if (stamp <= previous) {
+            // Even while /clock is paused a disconnect invalidates the current session.
+            if (!message->connected) {
+              fcu_state_.connected = false;
+            }
             return;
           }
           if (!offset_frame_id_.empty() &&
             (message->connected != fcu_state_.connected ||
             (message->connected && stamp - previous > fcu_state_timeout_)))
           {
-            reset_fcu_alignment(now());
+            reset_fcu_alignment(current);
             last_fcu_time_ns_ = 0;
           }
           fcu_state_ = *message;
-          if (message->armed && zero_timer_) {
-            zero_timer_->cancel();
-          }
         });
     }
     if (force_init_) {
@@ -183,7 +202,6 @@ public:
 
 private:
   using SteadyClock = std::chrono::steady_clock;
-  static constexpr double max_pose_age_sec = 0.3;
 
   struct OffsetCandidate
   {
@@ -240,14 +258,30 @@ private:
     have_vpe_ = false;
   }
 
+  rclcpp::Time observe_clock()
+  {
+    const auto current = now();
+    if (vision_clock_.rewound(current.nanoseconds())) {
+      // Discard the old ordering and anchor, without restarting force-init.
+      fcu_state_ = mavros_msgs::msg::State{};
+      last_fcu_time_ns_ = 0;
+      reset_fcu_alignment(rclcpp::Time(0, 0, current.get_clock_type()));
+      RCLCPP_INFO(get_logger(), "ROS clock moved backwards, cleared VPE history");
+    }
+    return current;
+  }
+
   void receive_fcu_time(const mavros_msgs::msg::TimesyncStatus & status)
   {
+    if (status.header.stamp.sec < 0) {
+      return;
+    }
     std::lock_guard<std::mutex> lock(mutex_);
-    const auto current = now();
+    const auto current = observe_clock();
     const rclcpp::Time stamp(status.header.stamp, current.get_clock_type());
     const auto remote_ns = status.remote_timestamp_ns;
     if (remote_ns == 0 || !fcu_connection_fresh(current) || stamp <= fcu_epoch_start_ ||
-      stamp > current || (current - stamp).seconds() > max_pose_age_sec)
+      stamp > current || (current - stamp).nanoseconds() > max_vision_age_ns)
     {
       return;
     }
@@ -305,10 +339,11 @@ private:
 
   bool accept_timestamp(const rclcpp::Time & stamp)
   {
-    const auto age = (now() - stamp).seconds();
-    if (stamp.nanoseconds() == 0 || age < -0.05 || age > max_pose_age_sec) {
+    const auto current = now();
+    if (!fresh_vision_stamp(stamp.nanoseconds(), current.nanoseconds())) {
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
-        "Skipping VPE pose: timestamp outside acceptance window (age %.3f s)", age);
+        "Skipping VPE pose: timestamp outside acceptance window (age %.3f s)",
+        (current - stamp).seconds());
       return false;
     }
     // Only real measurements participate in pose ordering. A camera frame can
@@ -319,9 +354,13 @@ private:
   void publish_pose(
     const std_msgs::msg::Header & header, const geometry_msgs::msg::Pose & input_pose)
   {
+    if (header.stamp.sec < 0) {
+      return;
+    }
     const rclcpp::Time stamp(header.stamp, get_clock()->get_clock_type());
     std::lock_guard<std::mutex> lock(mutex_);
-    if ((!offset_frame_id_.empty() && !fcu_connection_fresh(now())) || !accept_timestamp(stamp)) {
+    const auto current = observe_clock();
+    if ((!offset_frame_id_.empty() && !fcu_connection_fresh(current)) || !accept_timestamp(stamp)) {
       return;
     }
     try {
@@ -366,7 +405,7 @@ private:
         return;
       }
       vpe_transform.setRotation(raw_rotation);
-      if ((stamp - last_seen_stamp_).seconds() > max_pose_age_sec) {
+      if ((stamp - last_seen_stamp_).nanoseconds() > max_vision_age_ns) {
         candidate_.reset();
       }
       last_seen_stamp_ = stamp;
@@ -454,8 +493,8 @@ private:
 
   void publish_zero_if_needed()
   {
-    const auto current = now();
     std::lock_guard<std::mutex> lock(mutex_);
+    const auto current = observe_clock();
     const auto tick = SteadyClock::now();
     if (have_vpe_ || fcu_state_.armed || (force_init_deadline_ && tick >= *force_init_deadline_)) {
       zero_timer_->cancel();
@@ -487,6 +526,7 @@ private:
   double max_jump_m_{1.5};
   std::array<double, 36> covariance_{};
   std::optional<OffsetCandidate> candidate_;
+  VisionClock vision_clock_;
   rclcpp::Time last_seen_stamp_{0, 0, RCL_ROS_TIME};
   tf2::Vector3 last_raw_position_{0.0, 0.0, 0.0};
   tf2::Quaternion last_raw_rotation_{0.0, 0.0, 0.0, 1.0};

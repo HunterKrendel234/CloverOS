@@ -31,14 +31,16 @@ class CloverClient(Node):
 
     def __init__(self, node_name: str = "clover_client") -> None:
         super().__init__(node_name)
-        self._clients: dict[str, Any] = {}
+        self._service_clients: dict[str, Any] = {}
 
     def _call(self, service_name: str, service_type: Any, request: Any, timeout_sec: float = 5.0) -> Any:
+        if not math.isfinite(timeout_sec) or timeout_sec <= 0.0:
+            raise ValueError("Service timeout must be finite and positive")
         deadline = time.monotonic() + timeout_sec
-        client = self._clients.get(service_name)
+        client = self._service_clients.get(service_name)
         if client is None:
             client = self.create_client(service_type, service_name)
-            self._clients[service_name] = client
+            self._service_clients[service_name] = client
         while not client.service_is_ready():
             if not rclpy.ok():
                 raise ExternalShutdownException()
@@ -121,6 +123,8 @@ class CloverClient(Node):
     ) -> Navigate.Response:
         if not math.isfinite(timeout_sec) or timeout_sec <= 0.0:
             raise ValueError("Arrival timeout must be finite and positive")
+        if not math.isfinite(tolerance) or tolerance <= 0.0:
+            raise ValueError("Arrival tolerance must be finite and positive")
         res = self.navigate(x=x, y=y, z=z, yaw=yaw, speed=speed, frame_id=frame_id, auto_arm=auto_arm)
         if not res.success:
             raise RuntimeError(res.message or "navigate failed")

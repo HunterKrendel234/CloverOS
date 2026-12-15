@@ -36,6 +36,8 @@
 #include <tf2_ros/qos.hpp>
 #include <tf2_ros/transform_listener.hpp>
 
+#include "vision_timing.hpp"
+
 namespace clover_core
 {
 
@@ -142,20 +144,35 @@ private:
     tf2::Vector3 rate;
   };
 
+  rclcpp::Time observe_clock()
+  {
+    const auto current = now();
+    if (vision_clock_.rewound(current.nanoseconds())) {
+      rates_.clear();
+      previous_stamp_.reset();
+      last_vpe_stamp_.reset();
+    }
+    return current;
+  }
+
   void receive_imu(const sensor_msgs::msg::Imu & message)
   {
-    if (message.header.frame_id != fcu_frame_id_ || message.angular_velocity_covariance[0] < 0.0) {
+    if (message.header.frame_id != fcu_frame_id_ || message.angular_velocity_covariance[0] < 0.0 ||
+      message.header.stamp.sec < 0)
+    {
       return;
     }
     const auto & rate = message.angular_velocity;
     const tf2::Vector3 vector(rate.x, rate.y, rate.z);
     const rclcpp::Time stamp(message.header.stamp, get_clock()->get_clock_type());
-    const auto age = (now() - stamp).seconds();
-    if (!std::isfinite(vector.length2()) || stamp.nanoseconds() <= 0 || age < -0.05 || age > 0.3) {
+    const auto current = observe_clock();
+    if (!std::isfinite(vector.length2()) ||
+      !fresh_vision_stamp(stamp.nanoseconds(), current.nanoseconds()))
+    {
       return;
     }
     if (!rates_.empty() && stamp <= rates_.back().stamp) {
-      if ((rates_.back().stamp - now()).seconds() <= 0.05 &&
+      if ((rates_.back().stamp - current).seconds() <= 0.05 &&
         (rates_.back().stamp - stamp).seconds() <= 0.1)
       {
         return;
@@ -251,9 +268,11 @@ private:
 
   void receive_vpe(const std_msgs::msg::Header & header, const geometry_msgs::msg::Pose & pose)
   {
+    if (header.stamp.sec < 0) {
+      return;
+    }
     const rclcpp::Time stamp(header.stamp, get_clock()->get_clock_type());
-    const auto age = (now() - stamp).seconds();
-    if (age < -0.05 || age > 0.3) {
+    if (!fresh_vision_stamp(stamp.nanoseconds(), observe_clock().nanoseconds())) {
       return;
     }
     const auto & position = pose.position;
@@ -311,7 +330,7 @@ private:
   }
 
   cv::Rect calculate_roi(
-    const sensor_msgs::msg::Image & image, const sensor_msgs::msg::CameraInfo & info,
+    const sensor_msgs::msg::Image & image,
     const cv::Mat & matrix, const cv::Mat & distortion)
   {
     cv::Rect roi;
@@ -337,18 +356,12 @@ private:
       return cv::Rect();
     }
     roi &= cv::Rect(0, 0, static_cast<int>(image.width), static_cast<int>(image.height));
-    if (info.width != 0 && info.height != 0 &&
-      (info.width != image.width || info.height != image.height))
-    {
-      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
-        "CameraInfo dimensions differ from image dimensions");
-    }
     return roi;
   }
 
   void process_image(const sensor_msgs::msg::Image::ConstSharedPtr & message)
   {
-    if (!enabled_ || !message) {
+    if (!enabled_ || !message || message->header.stamp.sec < 0) {
       return;
     }
     const auto subscribed = [](const auto & publisher) {
@@ -364,17 +377,32 @@ private:
       return;
     }
     const rclcpp::Time stamp(message->header.stamp, get_clock()->get_clock_type());
+    const auto current = observe_clock();
+    if (!fresh_vision_stamp(stamp.nanoseconds(), current.nanoseconds())) {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+        "Skipping optical flow image: timestamp outside acceptance window (age %.3f s)",
+        (current - stamp).seconds());
+      return;
+    }
     if (disable_on_vpe_ && last_vpe_stamp_ && (stamp - *last_vpe_stamp_).seconds() < 0.1)
     {
       previous_stamp_.reset();
       return;
     }
-    if (stamp.nanoseconds() == 0 || (previous_stamp_ && stamp <= *previous_stamp_)) {
+    const auto interval = previous_stamp_ ? flow_interval((stamp - *previous_stamp_).nanoseconds()) :
+      FlowInterval::restart;
+    if (interval == FlowInterval::ignore) {
       return;
     }
     const auto & info = camera_info_;
     if (!info || info->header.frame_id != message->header.frame_id) {
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "Waiting for camera info");
+      return;
+    }
+    if (info->width != message->width || info->height != message->height) {
+      previous_stamp_.reset();
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+        "Skipping optical flow image: CameraInfo dimensions differ from image dimensions");
       return;
     }
 
@@ -392,7 +420,7 @@ private:
       const auto shared_image = cv_bridge::toCvShare(message);
       cv::Mat view = shared_image->image;
       if (!roi_initialized_ || view.size() != image_size_) {
-        roi_ = calculate_roi(*message, *info, matrix, distortion);
+        roi_ = calculate_roi(*message, matrix, distortion);
         image_size_ = view.size();
         roi_initialized_ = true;
         previous_stamp_.reset();
@@ -431,7 +459,7 @@ private:
         std::swap(current_, previous_);
         previous_stamp_ = stamp;
       };
-      if (!previous_stamp_ || (stamp - *previous_stamp_).seconds() > 0.1) {
+      if (!previous_stamp_ || interval == FlowInterval::restart) {
         advance();
         return;
       }
@@ -530,6 +558,9 @@ private:
         flow_.integrated_zgyro = static_cast<float>(gyro->z());
       }
     }
+    if (!fresh_vision_stamp(stamp.nanoseconds(), now().nanoseconds())) {
+      return;
+    }
     if (!calc_flow_gyro_ || (std::isfinite(flow_.integrated_xgyro) &&
       std::isfinite(flow_.integrated_ygyro)))
     {
@@ -555,6 +586,7 @@ private:
   cv::Size image_size_;
   cv::Point2d dft_bias_;
   cv::Mat previous_, current_, hann_, gray_, camera_matrix_, distortion_;
+  VisionClock vision_clock_;
   std::optional<rclcpp::Time> previous_stamp_;
   std::optional<rclcpp::Time> last_vpe_stamp_;
   std::deque<AngularRate> rates_;

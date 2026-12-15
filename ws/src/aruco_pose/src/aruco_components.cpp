@@ -137,7 +137,8 @@ public:
     estimate_poses_ = declare_parameter<bool>("estimate_poses", true);
     send_tf_ = declare_parameter<bool>("send_tf", true);
     use_map_markers_ = declare_parameter<bool>("use_map_markers", false);
-    estimate_map_marker_poses_ = declare_parameter<bool>("estimate_map_marker_poses", false);
+    // The map owns the static TF, but MarkerArray still reports the observed camera-relative pose.
+    estimate_map_marker_poses_ = declare_parameter<bool>("estimate_map_marker_poses", true);
     waiting_for_map_ = use_map_markers_;
     const double max_fps = declare_parameter<double>("max_fps", 0.0);
     const double debug_fps = declare_parameter<double>("debug_fps", 10.0);
@@ -368,6 +369,13 @@ private:
     if (!enabled_ || waiting_for_map_ || !message || !camera_info_) {
       return;
     }
+    if (camera_info_->header.frame_id != message->header.frame_id ||
+      camera_info_->width != message->width || camera_info_->height != message->height)
+    {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+        "Skipping ArUco frame: camera frame or resolution does not match CameraInfo");
+      return;
+    }
     const auto now = SteadyClock::now();
     if (now + 1ms < next_detection_) {
       return;
@@ -437,6 +445,7 @@ private:
         }
       }
       std::vector<geometry_msgs::msg::TransformStamped> transforms;
+      std::unordered_set<int> broadcast_ids;
       std::vector<std::pair<cv::Vec3d, cv::Vec3d>> debug_poses;
       for (size_t index = 0; index < ids.size(); ++index) {
         const bool estimate_pose = needs_pose(ids[index]);
@@ -474,7 +483,7 @@ private:
             marker.pose.orientation = align_to_vertical(
               marker.pose.orientation, vertical.transform.rotation, flip_vertical_, auto_flip_);
           }
-          if (send_tf_ && !map_ids_.contains(ids[index])) {
+          if (send_tf_ && !map_ids_.contains(ids[index]) && broadcast_ids.insert(ids[index]).second) {
             geometry_msgs::msg::TransformStamped transform;
             transform.header = message->header;
             transform.child_frame_id = frame_prefix_ + std::to_string(ids[index]);
@@ -515,7 +524,7 @@ private:
   bool enabled_{true}, estimate_poses_{true}, send_tf_{true}, use_map_markers_{false};
   bool flip_vertical_{false}, auto_flip_{false};
   bool waiting_for_map_{false};
-  bool estimate_map_marker_poses_{false};
+  bool estimate_map_marker_poses_{true};
   std::chrono::duration<double> detection_period_{}, debug_period_{};
   FrameTime next_detection_{}, next_debug_{};
   double length_{0.22};

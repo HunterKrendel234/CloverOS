@@ -14,23 +14,27 @@ from urllib.request import urlopen
 
 import yaml
 
-from ament_index_python.packages import get_package_share_directory
+from ament_index_python.packages import get_package_prefix, get_package_share_directory
 import cv2
+from clover_msgs.msg import LedState, NavTarget
 from clover_msgs.srv import SetPosition, SetVelocity
-from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, TransformStamped
+from composition_interfaces.srv import LoadNode
+from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
 from mavros_msgs.msg import OpticalFlowRad, PositionTarget, State, TimesyncStatus
 import numpy as np
 import rclpy
 from rclpy.duration import Duration
+from rclpy.parameter import Parameter
 from rclpy.time import Time
 from rclpy.parameter import parameter_value_to_python
 from rclpy.qos import (DurabilityPolicy, LivelinessPolicy, QoSCompatibility, QoSProfile, ReliabilityPolicy,
                        qos_check_compatible, qos_profile_sensor_data)
 from rcl_interfaces.srv import GetParameters
 from rosgraph_msgs.msg import Clock
-from sensor_msgs.msg import CameraInfo, Image, Imu, Range
+from sensor_msgs.msg import Image, Range
 from tf2_msgs.msg import TFMessage
-from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
+
+from check_flow import check_flow_frames
 
 
 def stop_component(child):
@@ -133,6 +137,28 @@ def spin_for(node, seconds):
         rclpy.spin_once(node, timeout_sec=max(0.0, deadline - time.monotonic()))
 
 
+def component_container(node, cleanup, name):
+    """Load installed plugins directly through the manager, without a CLI process per node."""
+    executable = Path(get_package_prefix("rclcpp_components")) / "lib/rclcpp_components/component_container_mt"
+    process = subprocess.Popen([str(executable), "--ros-args", "-r", f"__node:={name}"],
+                               start_new_session=True)
+    cleanup.callback(stop_component, process)
+    client = node.create_client(LoadNode, f"/{name}/_container/load_node")
+    cleanup.callback(node.destroy_client, client)
+    assert client.wait_for_service(timeout_sec=5.0), f"No component manager {name}"
+
+    def load(package, plugin, params, *, intra_process=False, remaps=()):
+        request = LoadNode.Request(package_name=package, plugin_name=f"{package}::{plugin}")
+        request.parameters = [Parameter(key, value=value).to_parameter_msg() for key, value in params.items()]
+        request.extra_arguments = [Parameter("use_intra_process_comms", value=intra_process).to_parameter_msg()]
+        request.remap_rules = list(remaps)
+        future = client.call_async(request)
+        spin_until(node, future.done, f"Could not load {plugin}")
+        assert future.result().success, future.result().error_message
+
+    return load
+
+
 def assert_qos_compatible(offered, requested, description):
     compatibility, reason = qos_check_compatible(offered, requested)
     assert compatibility != QoSCompatibility.ERROR, f"{description}: {reason}"
@@ -190,14 +216,11 @@ def check_force_init_stops(node, state_pub, reliable):
         topic = "/flight_test/bootstrap_armed" if armed else "/flight_test/bootstrap_deadline"
         seen = []
         sub = node.create_subscription(PoseStamped, topic, seen.append, reliable)
-        command = [
-            "ros2", "component", "standalone", "clover_core", "clover_core::VpePublisherNode",
-            "-p", "force_init:=true", "-p", "force_init_timeout:=0.5", "-p", f"output_topic:={topic}",
-        ]
         with ExitStack() as cleanup:
-            child = subprocess.Popen(command, start_new_session=True)
-            cleanup.callback(stop_component, child)
             cleanup.callback(node.destroy_subscription, sub)
+            load = component_container(node, cleanup, "bootstrap_test")
+            load("clover_core", "VpePublisherNode",
+                 {"force_init": True, "force_init_timeout": 0.5, "output_topic": topic})
             spin_until(node, lambda: state_pub.get_subscription_count() > state_subscribers
                        and sub.get_publisher_count(), "Bootstrap test endpoints did not match")
 
@@ -224,12 +247,9 @@ def check_vpe_anchor(node, state_pub, reliable):
     topic = "/flight_test/anchored_vision_pose"
     state_subscribers = state_pub.get_subscription_count()
     with ExitStack() as cleanup:
-        child = subprocess.Popen([
-            "ros2", "component", "standalone", "clover_core", "clover_core::VpePublisherNode",
-            "-p", "offset_frame_id:=flight_test_aruco_map", "-p", "offset_timeout:=0.45",
-            "-p", f"output_topic:={topic}",
-        ], start_new_session=True)
-        cleanup.callback(stop_component, child)
+        load = component_container(node, cleanup, "anchor_test")
+        load("clover_core", "VpePublisherNode", {
+            "offset_frame_id": "flight_test_aruco_map", "offset_timeout": 0.45, "output_topic": topic})
         sub = node.create_subscription(PoseStamped, topic, estimates.append, reliable)
         cleanup.callback(node.destroy_subscription, sub)
         vision = node.create_publisher(PoseStamped, "/vpe_publisher/pose", reliable)
@@ -312,100 +332,29 @@ def check_vpe_anchor(node, state_pub, reliable):
         reacquire(9.0)
 
 
-def check_flow_frames(node, reliable):
-    flow = []
-    sub = node.create_subscription(OpticalFlowRad, "/mavros/px4flow/raw/send", flow.append, reliable)
-    images = node.create_publisher(Image, "/main_camera/image_raw", qos_profile_sensor_data)
-    calibration = node.create_publisher(CameraInfo, "/main_camera/camera_info", qos_profile_sensor_data)
-    imu = node.create_publisher(Imu, "/mavros/imu/data", qos_profile_sensor_data)
-    vision = node.create_publisher(PoseStamped, "/mavros/vision_pose/pose", reliable)
-    static_tf = StaticTransformBroadcaster(node)
-    dynamic_tf = TransformBroadcaster(node)
-    transform = TransformStamped()
-    transform.header.frame_id = "base_link"
-    transform.child_frame_id = "main_camera_optical"
-    transform.transform.rotation.x = np.sqrt(0.5)
-    transform.transform.rotation.y = -np.sqrt(0.5)
-    static_tf.sendTransform(transform)
+def check_retained_states(node, latched):
+    from clover_peripherals.led_node import LedNode
 
-    inputs = (images, calibration, imu)
-    def inputs_matched():
-        return all(
-            pub.get_subscription_count() and any(
-                endpoint.node_name == "optical_flow"
-                for endpoint in node.get_subscriptions_info_by_topic(pub.topic_name)
-            )
-            for pub in inputs
-        )
-
-    spin_until(node, inputs_matched, "Optical Flow sensor endpoints did not match")
-    for pub in inputs:
-        check_publisher_qos(node, pub)
-    info = CameraInfo(width=160, height=160)
-    info.header.frame_id = transform.child_frame_id
-    info.k = [150., 0., 80., 0., 150., 80., 0., 0., 1.]
-    calibration.publish(info)
-    spin_for(node, 0.1)
-
-    textured = np.random.default_rng(17).integers(0, 256, (160, 160), dtype=np.uint8)
-
-    def frame_pair(first, second, offsets, body_delta=None):
-        start = node.get_clock().now() - Duration(seconds=0.075)
-        if body_delta is not None:
-            initial = TransformStamped()
-            initial.header.frame_id = "map"
-            initial.header.stamp = start.to_msg()
-            initial.child_frame_id = "base_link"
-            initial.transform.rotation.w = 1.0
-            final = TransformStamped()
-            final.header.frame_id = "map"
-            final.header.stamp = (start + Duration(seconds=0.07)).to_msg()
-            final.child_frame_id = "base_link"
-            rotation = final.transform.rotation
-            rotation.x, rotation.y, rotation.z = body_delta
-            rotation.w = np.sqrt(1.0 - np.dot(body_delta, body_delta))
-            dynamic_tf.sendTransform([initial, final])
-            estimate = PoseStamped()
-            estimate.header.stamp = start.to_msg()
-            estimate.pose.position.x = 1.0
-            estimate.pose.orientation.w = 1.0
-            vision.publish(estimate)
-            spin_for(node, 0.05)
-        for offset in offsets:
-            sample = Imu()
-            sample.header.frame_id = "base_link"
-            sample.header.stamp = (start + Duration(seconds=offset)).to_msg()
-            sample.angular_velocity.x = 0.2
-            imu.publish(sample)
-            spin_for(node, 0.01)
-        for offset, pixels in ((0.0, first), (0.07, second)):
-            image = Image(width=160, height=160, encoding="mono8", step=160, data=pixels.tobytes())
-            image.header.frame_id = transform.child_frame_id
-            image.header.stamp = (start + Duration(seconds=offset)).to_msg()
-            images.publish(image)
-            spin_for(node, 0.08)
-        spin_for(node, 0.12)
-
-    blank = np.full_like(textured, 128)
-    frame_pair(blank, blank, (0.0, 0.035, 0.07))
-    assert not flow, "Uniform images generated a flight flow estimate"
-    frame_pair(textured, textured, (0.0, 0.07))
-    assert not flow, "An interior IMU gap generated a flight flow estimate"
-    frame_pair(textured, np.roll(textured, 2, axis=0), (0.0, 0.035, 0.07))
-    assert flow, "Textured frames with fresh IMU generated no flow"
-    assert flow[-1].integration_time_us == 70000
-    np.testing.assert_allclose(flow[-1].integrated_xgyro, 0.014, atol=1e-5, rtol=0)
-    flow.clear()
-    delta = np.array((0.006, -0.008, 0.0045))
-    frame_pair(textured, textured, (), delta)
-    assert flow, "Stamped TF fallback sent no flow with IMU gaps and a recent vision pose"
-    assert flow[-1].integration_time_us == 70000
-    np.testing.assert_allclose(
-        (flow[-1].integrated_xgyro, flow[-1].integrated_ygyro, flow[-1].integrated_zgyro),
-        2.0 * delta, atol=1e-5, rtol=0)
-    for pub in (images, calibration, imu, vision):
-        node.destroy_publisher(pub)
-    node.destroy_subscription(sub)
+    # No executor spins the software LED node. Only its initial state can arrive.
+    led = LedNode()
+    try:
+        for kind, topic in ((LedState, "/led/state"), (NavTarget, "/simple_offboard/target")):
+            spin_until(node, lambda: node.count_publishers(topic), f"No publisher on {topic}")
+            offer, = node.get_publishers_info_by_topic(topic)
+            assert offer.qos_profile.durability == DurabilityPolicy.TRANSIENT_LOCAL
+            assert offer.qos_profile.reliability == ReliabilityPolicy.RELIABLE
+            messages = []
+            sub = node.create_subscription(kind, topic, messages.append, latched)
+            try:
+                spin_until(node, lambda: messages, f"No retained state on {topic}")
+                if kind is NavTarget:
+                    assert not messages[-1].active
+                else:
+                    assert messages[-1].effect == "fill"
+            finally:
+                node.destroy_subscription(sub)
+    finally:
+        led.destroy_node()
 
 
 def check_offboard_stop(node, state_pub, reliable):
@@ -481,7 +430,8 @@ def main():
     args = parser.parse_args()
     share = Path(get_package_share_directory("clover_bringup"))
     map_path = share / "maps/map.txt"
-    rclpy.init()
+    rclpy.init(args=["--ros-args", "-p", "led_node:hardware_enabled:=false",
+                     "-p", "led_node:led_notify:=false"])
     node = rclpy.create_node("clover_graph_test")
     image = []
     latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
@@ -494,7 +444,7 @@ def main():
         ["aruco_pose", "aruco_pose::ArucoMapNode", "-p", f"map:={map_path}",
          "-e", "use_intra_process_comms:=true"],
         ["clover_core", "clover_core::OpticalFlowNode", "-p", "calc_flow_gyro:=true",
-         "-p", "allow_tf_gyro_fallback:=true", "-p", "disable_on_vpe:=false"],
+         "-p", "roi_rad:=0.8", "-p", "allow_tf_gyro_fallback:=true", "-p", "disable_on_vpe:=false"],
         ["clover_core", "clover_core::VpePublisherNode",
          "-p", f"output_topic:={vision_pose}", "-p", f"output_cov_topic:={vision_cov}"],
     ]
@@ -652,7 +602,8 @@ def main():
                 rclpy.spin_once(node, timeout_sec=0.1)
             assert estimates[-1].header.stamp == sample.header.stamp
             if not args.mavros:
-                check_flow_frames(node, reliable)
+                check_retained_states(node, latched)
+                check_flow_frames(node, reliable, spin_until, spin_for, check_publisher_qos)
                 check_offboard_stop(node, state_pub, reliable)
                 check_force_init_stops(node, state_pub, reliable)
                 check_vpe_anchor(node, state_pub, reliable)

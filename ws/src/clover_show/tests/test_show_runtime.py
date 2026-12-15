@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import importlib
 import math
 import select
@@ -16,7 +17,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
 from clover_show.animation import Frame
-from clover_show.protocol import StreamDecoder, create_action_message, create_request
+from clover_show.protocol import StreamDecoder, create_action_message, create_message, create_request
 
 
 class FakeNode:
@@ -127,6 +128,58 @@ class RuntimeTests(unittest.TestCase):
         message = SimpleNamespace(connected=True, armed=armed, mode=mode, system_status=4 if armed else 3)
         self.node._state_callback(message)
         self.watchdog._state(message)
+
+    def request(self, name, request_id):
+        with patch.object(self.node.network, "_send") as send:
+            packet = create_request(name, request_id)
+            self.node.network._process_message(*StreamDecoder().feed(packet)[0])
+            send.assert_called_once()
+            header, payload = StreamDecoder().feed(send.call_args.args[0])[0]
+        self.assertEqual(header["message-type"], "response")
+        self.assertEqual(header["requested_value"], name)
+        self.assertEqual(header["request_id"], request_id)
+        self.assertIs(type(header["request_id"]), type(request_id))
+        return payload["value"]
+
+    def upload_animation(self, data):
+        packet = create_message(data, "binary", "message", {"action": "filetransfer", "filepath": "animation.csv"})
+        self.node.network._process_message(*StreamDecoder().feed(packet)[0])
+
+    def test_registration_ids_and_time_round_trip(self):
+        for request_id in ("0042", "id-1", 42):
+            with self.subTest(request_id=request_id):
+                self.assertEqual(self.request("id", request_id), self.node.network.client_id)
+                self.assertTrue(self.request("clover_dir", request_id))
+                with patch.object(time, "time", return_value=12345.25):
+                    self.assertEqual(self.request("time", request_id), 12345.25)
+
+    def test_bad_csv_cannot_leave_last_animation_ready_for_start(self):
+        self.connect_fcu()
+        self.node.runner = Mock()
+        self.node.control.get_telemetry = Mock(return_value=SimpleNamespace(connected=True, x=0, y=0, z=0))
+        self.upload_animation(b"show\n0,0,0,0,0,0,0,0\n1,0,0,1,0,0,0,0\n")
+        self.assertEqual(self.node.animation.state, "OK")
+        self.upload_animation(b"x" * (csv.field_size_limit() + 1))
+        self.assertIn("CSV", self.node.animation.state)
+        self.node.network._action("start", {"time": str(time.time())})
+        self.node.runner.start.assert_not_called()
+
+    def test_ground_level_must_be_finite_when_checked(self):
+        self.connect_fcu()
+        self.node.runner = Mock()
+        self.node.control.get_telemetry = Mock(return_value=SimpleNamespace(connected=True, x=0, y=0, z=0))
+        self.upload_animation(b"show\n0,0,0,0,0,0,0,0\n1,0,0,1,0,0,0,0\n")
+        for ground in ("nan", "-inf"):
+            with self.subTest(ground=ground):
+                self.node.config.set("ANIMATION", "ground_level", ground)
+                self.node.network._action("start", {"time": str(time.time())})
+                self.node.runner.start.assert_not_called()
+        self.node.config.set("ANIMATION", "ground_level", "current")
+        self.node.config.set("FLIGHT", "frame_id", "aruco_map")
+        self.node.network._action("start", {"time": "12345.25"})
+        self.node.control.get_telemetry.assert_called_with("aruco_map")
+        self.node.runner.start.assert_called_once()
+        self.assertEqual(self.node.runner.start.call_args.args[1], 12345.25)
 
     def test_ros_graph_wiring_and_request_fields(self):
         expected = {
@@ -256,6 +309,177 @@ class RuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Busy"):
             self.node.execute_frame(Frame(0, 1.0, 2.0, 3.0, math.nan, 0, 0, 0, 0.1))
         self.connect_fcu(armed=True, mode="POSCTL")
+        self.assertTrue(self.node.runner.cancelled)
+
+    def test_busy_stops_queue_and_remains_visible_until_new_run(self):
+        self.connect_fcu(armed=True)
+        runner = self.node.runner
+        self.addCleanup(runner.stop, wait=True)
+        self.node.config.set("LED", "use", False)
+        self.node.config.set("FLIGHT", "frame_id", "aruco_map")
+        fly = Frame(17, 1.0, 2.0, 3.0, math.nan, 0, 0, 0, 0.0)
+        land = Frame(18, 0, 0, 0, math.nan, 0, 0, 0, 0.0, "land")
+        with patch.object(self.node.control, "call", return_value=SimpleNamespace(success=False, message="Busy")) as call:
+            with self.assertLogs("clover_show.client", level="ERROR"):
+                runner.start([fly, land], time.time())
+                runner._thread.join(2)
+            self.assertFalse(runner._thread.is_alive())
+            call.assert_called_once()
+            self.assertEqual(call.call_args.args[0], "set_position")
+            self.assertEqual(call.call_args.args[1].frame_id, "aruco_map")
+            self.assertFalse(call.call_args.args[1].auto_arm)
+            self.node.network._action("resume", {"time": time.time()})
+            self.node.control.get_telemetry = Mock(return_value=None)
+            self.node.control.get_params = Mock(return_value=[None] * 3)
+            status = self.request("telemetry", "0042")["last_task"]
+            self.assertTrue(status.startswith("Error fly #17: Busy"), status)
+            self.assertIn("set_position", status)
+            self.assertTrue(runner.cancelled)
+            self.assertFalse(runner._frames)
+            self.assertEqual(self.request("telemetry", 42)["last_task"], status)
+            call.assert_called_once()
+            call.return_value = SimpleNamespace(success=True)
+            runner.start([fly], time.time())
+            runner._thread.join(2)
+            self.assertFalse(runner._thread.is_alive())
+            self.assertFalse(runner.cancelled)
+            self.assertEqual(runner.last_task, "No task")
+            self.assertEqual([entry.args[0] for entry in call.call_args_list], ["set_position", "set_position"])
+
+    def test_failed_landing_does_not_mask_pilot_takeover_on_next_run(self):
+        self.connect_fcu(armed=True)
+        self.node.control = Mock()
+        self.node.control.trigger.return_value = SimpleNamespace(success=False, message="Busy")
+        with self.assertRaisesRegex(RuntimeError, "Busy"):
+            self.node.land(use_leds=False)
+        runner = self.node.runner
+        self.addCleanup(runner.stop, wait=True)
+        runner.start([Frame(0, 0, 0, 1, math.nan, 0, 0, 0, 0.1)], time.time() + 60)
+        self.connect_fcu(armed=True, mode="POSCTL")
+        self.assertTrue(runner.cancelled)
+        self.node.control.trigger.assert_called_once_with("land")
+        self.node.control.set_position.assert_not_called()
+
+    def test_interruption_during_start_check_requires_a_new_command(self):
+        self.connect_fcu(armed=True)
+        runner = self.node.runner
+        self.addCleanup(runner.stop, wait=True)
+        self.node.control = Mock()
+        self.upload_animation(b"show\n0,0,0,0,0,0,0,0\n1,0,0,1,0,0,0,0\n")
+        pose = SimpleNamespace(connected=True, x=0, y=0, z=0)
+        start = {"time": str(time.time() + 60)}
+
+        def interrupted(_frame):
+            self.connect_fcu(armed=True, mode="POSCTL")
+            self.connect_fcu(armed=True)
+            return pose
+
+        self.node.control.get_telemetry.side_effect = interrupted
+        self.node.network._action("start", start)
+        self.node.network._action("resume", start)
+        self.assertTrue(runner.cancelled)
+        self.assertFalse(runner._frames)
+        self.node.control.get_telemetry.side_effect = None
+        self.node.control.get_telemetry.return_value = pose
+        self.node.network._action("start", start)
+        self.assertFalse(runner.cancelled)
+        self.assertTrue(runner._frames)
+        self.node.network._action("stop", {})
+        runner._thread.join(2)
+        self.assertFalse(runner._thread.is_alive())
+        self.assertFalse(runner._frames)
+        self.node.control.set_position.assert_not_called()
+
+    def test_interrupted_takeoff_z_is_not_requeued_after_recovery(self):
+        self.connect_fcu()
+        runner = self.node.runner
+        self.addCleanup(runner.stop, wait=True)
+        pose = SimpleNamespace(connected=True, x=1, y=2, z=0)
+
+        def interrupted(_frame):
+            self.node._emergency_callback(SimpleNamespace(data=True))
+            self.node._emergency_callback(SimpleNamespace(data=False))
+            return pose
+
+        with patch.object(runner, "_execute") as execute:
+            self.node.control.get_telemetry = Mock(side_effect=interrupted)
+            self.node.network._action("takeoff_z", {"z": "1.5"})
+            if runner._thread:
+                runner._thread.join(2)
+            execute.assert_not_called()
+            self.assertTrue(runner.cancelled)
+            self.node.control.get_telemetry = Mock(return_value=pose)
+            self.node.network._action("takeoff_z", {"z": "1.5"})
+            runner._thread.join(2)
+            execute.assert_called_once()
+            self.assertEqual(execute.call_args.args[0].z, 1.5)
+
+    def test_landing_interrupted_during_led_does_not_send_land(self):
+        runner = self.node.runner
+        self.addCleanup(runner.stop, wait=True)
+        frame = Frame(18, 0, 0, 0, math.nan, 0, 0, 0, 0.0, "land")
+        for modes in (("POSCTL",), ("ALTCTL",), (None, "OFFBOARD"), ("AUTO.LAND", "OFFBOARD")):
+            with self.subTest(modes=modes):
+                self.connect_fcu(armed=True)
+                self.node.control = Mock()
+
+                def interrupt(effect, *_rgb):
+                    if effect == "blink_fast":
+                        for mode in modes:
+                            if mode is None:
+                                self.node._state_callback(SimpleNamespace(connected=False, armed=False, mode=""))
+                            else:
+                                self.connect_fcu(armed=True, mode=mode)
+
+                def land(_key):
+                    self.connect_fcu(armed=False, mode="AUTO.LAND")
+                    return SimpleNamespace(success=True)
+
+                self.node.control.set_led.side_effect = interrupt
+                self.node.control.trigger.side_effect = land
+                runner.start([frame], time.time())
+                runner._thread.join(2)
+                self.assertFalse(runner._thread.is_alive())
+                self.node.control.trigger.assert_not_called()
+                self.node.control.set_led.assert_called_once_with("blink_fast", 255, 0, 0)
+                self.assertTrue(runner.cancelled)
+
+    def test_land_in_posctl_rejected_without_another_heartbeat(self):
+        self.connect_fcu(armed=True, mode="POSCTL")
+        runner = self.node.runner
+        self.addCleanup(runner.stop, wait=True)
+        self.node.control.set_led = Mock()
+        self.node.control.trigger = Mock()
+        with self.assertLogs("clover_show.client", level="ERROR"):
+            self.node.network._action("land", {})
+            runner._thread.join(2)
+        self.assertFalse(runner._thread.is_alive())
+        self.node.control.trigger.assert_not_called()
+        self.assertTrue(runner.cancelled)
+        self.node.control.get_telemetry = Mock(return_value=None)
+        self.node.control.get_params = Mock(return_value=[None] * 3)
+        status = self.request("telemetry", "0042")["last_task"]
+        self.assertIn("Error land", status)
+        self.assertIn("POSCTL", status)
+
+    def test_normal_landing_allows_final_led_and_subsequent_cancellation(self):
+        self.connect_fcu(armed=True)
+        self.node.control = Mock()
+
+        def land(_key):
+            self.connect_fcu(armed=True, mode="AUTO.LAND")
+            self.connect_fcu(armed=False, mode="AUTO.LAND")
+            return SimpleNamespace(success=True)
+
+        self.node.control.trigger.side_effect = land
+        self.addCleanup(self.node.runner.stop, wait=True)
+        self.node.network._action("land", {})
+        self.node.runner._thread.join(2)
+        self.assertFalse(self.node.runner._thread.is_alive())
+        self.node.control.trigger.assert_called_once_with("land")
+        self.node.control.set_led.assert_called_with("fill", 0, 0, 0)
+        self.assertFalse(self.node.runner.cancelled)
+        self.node._state_callback(SimpleNamespace(connected=False, armed=False, mode=""))
         self.assertTrue(self.node.runner.cancelled)
 
     def test_waypoint_reports_rejection_and_requires_armed_offboard_telemetry(self):

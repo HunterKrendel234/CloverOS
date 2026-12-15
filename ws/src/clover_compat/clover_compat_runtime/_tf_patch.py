@@ -191,17 +191,20 @@ def patch_tf2_ros() -> None:
     orig_can = tf2_ros.Buffer.can_transform
     orig_transform = getattr(tf2_ros.Buffer, "transform", None)
 
-    def _compat_lookup(self, target_frame, source_frame, time_arg=None, timeout=None):
-        t = _to_rclpy_time(time_arg)
-        if timeout is None:
-            return orig_lookup(self, target_frame, source_frame, t)
+    def _lookup_time(time, time_arg):
+        # Older CloverOS scripts could name the shim's time_arg explicitly.
+        if time is not None and time_arg is not None:
+            raise TypeError("Pass either time or time_arg")
+        return _to_rclpy_time(time if time is not None else time_arg)
+
+    def _compat_lookup(self, target_frame, source_frame, time=None, timeout=None, *, time_arg=None):
+        t = _lookup_time(time, time_arg)
         return orig_lookup(self, target_frame, source_frame, t, _to_rclpy_duration(timeout))
 
-    def _compat_can(self, target_frame, source_frame, time_arg=None, timeout=None):
-        t = _to_rclpy_time(time_arg)
-        if timeout is None:
-            return orig_can(self, target_frame, source_frame, t)
-        return orig_can(self, target_frame, source_frame, t, _to_rclpy_duration(timeout))
+    def _compat_can(self, target_frame, source_frame, time=None, timeout=None, return_debug_tuple=False,
+                    *, time_arg=None):
+        t = _lookup_time(time, time_arg)
+        return orig_can(self, target_frame, source_frame, t, _to_rclpy_duration(timeout), return_debug_tuple)
 
     def _compat_transform(self, object_stamped, target_frame, timeout=None, new_type=None):
         dur = _to_rclpy_duration(timeout) if timeout is not None else _to_rclpy_duration(0.0)
