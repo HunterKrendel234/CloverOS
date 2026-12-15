@@ -10,9 +10,7 @@ find_package(builtin_interfaces REQUIRED)
 find_package(cv_bridge REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(mavros_msgs REQUIRED)
-find_package(message_filters REQUIRED)
 find_package(OpenCV REQUIRED COMPONENTS core imgproc calib3d imgcodecs)
-find_package(rcl_interfaces REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_components REQUIRED)
 find_package(sensor_msgs REQUIRED)
@@ -62,7 +60,6 @@ add_clover_component(
   src/optical_flow_node.cpp
   "clover_core::OpticalFlowNode"
 )
-ament_target_dependencies(optical_flow_node message_filters rcl_interfaces)
 add_clover_component(
   vpe_publisher_node
   src/vpe_publisher_node.cpp
@@ -87,15 +84,6 @@ ament_target_dependencies(simple_offboard
 target_include_directories(simple_offboard PRIVATE ${GeographicLib_INCLUDE_DIRS})
 target_link_libraries(simple_offboard ${GeographicLib_LIBRARIES})
 install(TARGETS simple_offboard DESTINATION lib/${PROJECT_NAME})
-
-if(BUILD_TESTING)
-  find_package(ament_cmake_gtest REQUIRED)
-  ament_add_gtest(test_vision test/test_vision.cpp)
-  target_compile_features(test_vision PRIVATE cxx_std_20)
-  target_include_directories(test_vision PRIVATE src ${OpenCV_INCLUDE_DIRS})
-  target_link_libraries(test_vision ${OpenCV_LIBRARIES})
-  ament_target_dependencies(test_vision rclcpp tf2)
-endif()
 
 ament_export_dependencies(cv_bridge rclcpp rclcpp_components sensor_msgs std_msgs)
 ament_package()
