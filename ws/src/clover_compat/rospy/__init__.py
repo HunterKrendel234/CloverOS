@@ -371,13 +371,24 @@ _FLIGHT_SENSOR_TOPICS = {
 }
 
 
+def _graph_name(name: str) -> str:
+    value = str(name)
+    if value.startswith("~"):
+        # ROS 1 accepts both ~topic and ~/topic. Include the actual anonymous
+        # suffix and namespace, which can differ from the requested node name.
+        prefix = RUNTIME.ensure_node().get_fully_qualified_name()
+        suffix = value[1:].lstrip("/")
+        return f"{prefix}/{suffix}" if suffix else prefix
+    return "/" + value.lstrip("/")
+
+
 def _normalize_topic(name: str) -> str:
-    normalized = "/" + str(name).lstrip("/")
+    normalized = _graph_name(name)
     return _TOPIC_REMAPS.get(normalized, normalized)
 
 
 def _normalize_service(name: str) -> str:
-    return "/" + str(name).lstrip("/")
+    return _graph_name(name)
 
 
 def _qos_for_publisher(topic: str, queue_size: int, latch: bool):
@@ -433,7 +444,16 @@ def _qos_for_subscriber(node: Any, topic: str, queue_size: int | None):
             durability=DurabilityPolicy.TRANSIENT_LOCAL,
         )
     if topic.startswith(_SENSOR_DATA_PREFIXES):
-        return qos_profile_sensor_data
+        # The broad MAVROS prefix also covers control topics. Keep its fallback
+        # unchanged. Known MAVROS sensors already use _FLIGHT_SENSOR_TOPICS.
+        if not queue_size or topic.startswith("/mavros/"):
+            return qos_profile_sensor_data
+        return QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=depth,
+            reliability=qos_profile_sensor_data.reliability,
+            durability=qos_profile_sensor_data.durability,
+        )
     return QoSProfile(
         history=HistoryPolicy.KEEP_LAST,
         depth=depth,

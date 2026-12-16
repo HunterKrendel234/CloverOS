@@ -142,15 +142,11 @@ public:
     waiting_for_map_ = use_map_markers_;
     const double max_fps = declare_parameter<double>("max_fps", 0.0);
     const double debug_fps = declare_parameter<double>("debug_fps", 10.0);
-    if (!std::isfinite(max_fps) || max_fps < 0.0 ||
-      !std::isfinite(debug_fps) || debug_fps <= 0.0)
-    {
+    if (!valid_rate(max_fps, true) || !valid_rate(debug_fps, false)) {
       throw std::invalid_argument("max_fps must be nonnegative and debug_fps must be positive");
     }
-    if (max_fps > 0.0) {
-      detection_period_ = std::chrono::duration<double>(1.0 / max_fps);
-    }
-    debug_period_ = std::chrono::duration<double>(1.0 / debug_fps);
+    set_rate(max_fps, detection_period_, next_detection_);
+    set_rate(debug_fps, debug_period_, next_debug_);
     length_ = declare_parameter<double>("length", 0.22);
     dictionary_id_ = declare_parameter<int>("dictionary", 2);
     frame_prefix_ = declare_parameter<std::string>("frame_id_prefix", "aruco_");
@@ -225,6 +221,7 @@ public:
           distortion_ = distortion_coefficients(*message);
         }
         camera_info_ = std::move(message);
+        process_first_image();
       });
     image_sub_ = create_subscription<sensor_msgs::msg::Image>(
       image_topic_, qos,
@@ -246,16 +243,18 @@ public:
     tf_buffer_.setUsingDedicatedThread(true);
     transform_broadcaster_ = std::make_shared<tf2_ros::TransformBroadcaster>(this);
     set_parameters_callback_handle_ = add_on_set_parameters_callback(
-      [this](const std::vector<rclcpp::Parameter> & params) {
+      [](const std::vector<rclcpp::Parameter> & params) {
         rcl_interfaces::msg::SetParametersResult result;
         result.successful = true;
         for (const auto & param : params) {
-          if (param.get_name() == "enabled" && param.get_type() == rclcpp::ParameterType::PARAMETER_BOOL) {
-            enabled_ = param.as_bool();
-          } else if (param.get_name() == "estimate_poses" && param.get_type() == rclcpp::ParameterType::PARAMETER_BOOL) {
-            estimate_poses_ = param.as_bool();
-          } else if (param.get_name() == "send_tf" && param.get_type() == rclcpp::ParameterType::PARAMETER_BOOL) {
-            send_tf_ = param.as_bool();
+          if (param.get_name() == "max_fps" || param.get_name() == "debug_fps") {
+            if (param.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE ||
+              !valid_rate(param.as_double(), param.get_name() == "max_fps"))
+            {
+              result.successful = false;
+              result.reason = "Invalid frame rate for " + param.get_name();
+              return result;
+            }
           } else if (param.get_name() == "length" &&
             (param.get_type() == rclcpp::ParameterType::PARAMETER_DOUBLE ||
              param.get_type() == rclcpp::ParameterType::PARAMETER_INTEGER))
@@ -267,10 +266,35 @@ public:
               result.reason = "length must be positive";
               return result;
             }
-            length_ = val;
           }
         }
         return result;
+      });
+    // A later validator can still reject the whole transaction. Apply only committed values.
+    post_set_parameters_callback_handle_ = add_post_set_parameters_callback(
+      [this](const std::vector<rclcpp::Parameter> & params) {
+        for (const auto & param : params) {
+          const auto & name = param.get_name();
+          if (name == "max_fps") {
+            set_rate(param.as_double(), detection_period_, next_detection_);
+          } else if (name == "debug_fps") {
+            set_rate(param.as_double(), debug_period_, next_debug_);
+          } else if (name == "enabled") {
+            enabled_ = param.as_bool();
+            if (!enabled_) {
+              first_image_.reset();
+              std::lock_guard<std::mutex> lock(debug_mutex_);
+              pending_debug_.reset();
+            }
+          } else if (name == "estimate_poses") {
+            estimate_poses_ = param.as_bool();
+          } else if (name == "send_tf") {
+            send_tf_ = param.as_bool();
+          } else if (name == "length") {
+            length_ = param.get_type() == rclcpp::ParameterType::PARAMETER_DOUBLE
+              ? param.as_double() : static_cast<double>(param.as_int());
+          }
+        }
       });
     RCLCPP_INFO(get_logger(), "ArUco detector ready with dictionary %d", dictionary_id_);
   }
@@ -278,6 +302,21 @@ public:
 private:
   using SteadyClock = std::chrono::steady_clock;
   using FrameTime = std::chrono::time_point<SteadyClock, std::chrono::duration<double>>;
+
+  static bool valid_rate(double fps, bool allow_unlimited)
+  {
+    return (allow_unlimited && fps == 0.0) ||
+           (std::isfinite(fps) && fps > 0.0 && std::isfinite(1.0 / fps));
+  }
+
+  static void set_rate(double fps, std::chrono::duration<double> & period, FrameTime & next)
+  {
+    const std::chrono::duration<double> updated(fps == 0.0 ? 0.0 : 1.0 / fps);
+    if (period != updated) {
+      period = updated;
+      next = {};
+    }
+  }
 
   struct DebugFrame
   {
@@ -344,6 +383,26 @@ private:
       }
     }
     waiting_for_map_ = false;
+    process_first_image();
+  }
+
+  // The executor may deliver the first image before the matching CameraInfo
+  // or retained map. Only hold the newest frame while inputs are starting.
+  void process_first_image()
+  {
+    if (!first_image_ || !camera_info_ || waiting_for_map_) {
+      return;
+    }
+    if (SteadyClock::now() - first_image_time_ > 100ms) {
+      first_image_.reset();
+      return;
+    }
+    // An earlier CameraInfo can arrive first. Keep the pending image until
+    // its own calibration arrives or another image supersedes it.
+    if (first_image_->header == camera_info_->header) {
+      auto image = std::move(first_image_);
+      detect(image);
+    }
   }
 
   void set_marker_lengths(
@@ -366,14 +425,26 @@ private:
 
   void detect(const sensor_msgs::msg::Image::ConstSharedPtr & message)
   {
-    if (!enabled_ || waiting_for_map_ || !message || !camera_info_) {
+    if (!enabled_ || !message) {
       return;
     }
+    if (waiting_for_map_ || !camera_info_) {
+      first_image_ = message;
+      first_image_time_ = SteadyClock::now();
+      return;
+    }
+    first_image_.reset();
     if (camera_info_->header.frame_id != message->header.frame_id ||
       camera_info_->width != message->width || camera_info_->height != message->height)
     {
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
         "Skipping ArUco frame: camera frame or resolution does not match CameraInfo");
+      return;
+    }
+    // A buffered capture can be delivered again once calibration is ready.
+    // Ignore consecutive repeats only. Zero stamps and clock resets are valid inputs.
+    const auto & stamp = message->header.stamp;
+    if ((stamp.sec != 0 || stamp.nanosec != 0) && message->header == last_detected_header_) {
       return;
     }
     const auto now = SteadyClock::now();
@@ -507,6 +578,7 @@ private:
       if (output) {
         marker_pub_->publish(std::move(output));
       }
+      last_detected_header_ = message->header;
       if (publish_debug) {
         std::lock_guard<std::mutex> lock(debug_mutex_);
         pending_debug_ = DebugFrame{message, std::move(corners), std::move(ids),
@@ -524,6 +596,9 @@ private:
   bool enabled_{true}, estimate_poses_{true}, send_tf_{true}, use_map_markers_{false};
   bool flip_vertical_{false}, auto_flip_{false};
   bool waiting_for_map_{false};
+  sensor_msgs::msg::Image::ConstSharedPtr first_image_;
+  SteadyClock::time_point first_image_time_{};
+  sensor_msgs::msg::Image::_header_type last_detected_header_;
   bool estimate_map_marker_poses_{true};
   std::chrono::duration<double> detection_period_{}, debug_period_{};
   FrameTime next_detection_{}, next_debug_{};
@@ -561,6 +636,7 @@ private:
   rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr debug_pub_;
   rclcpp::Service<clover_msgs::srv::SetMarkers>::SharedPtr set_length_service_;
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr set_parameters_callback_handle_;
+  rclcpp::node_interfaces::PostSetParametersCallbackHandle::SharedPtr post_set_parameters_callback_handle_;
 };
 
 class ArucoMapNode final : public rclcpp::Node

@@ -7,8 +7,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from geometry_msgs.msg import PoseStamped
-from mavros_msgs.msg import TimesyncStatus
-from sensor_msgs.msg import Image
+from mavros_msgs.msg import State, TimesyncStatus
+from sensor_msgs.msg import BatteryState, Image
 
 from clover_peripherals.selfcheck import Selfcheck
 
@@ -21,6 +21,50 @@ def reply(received, rtt, stamp=None):
 
 
 class SelfcheckTests(unittest.TestCase):
+    def test_battery_drops_invalid_voltage_and_expires_on_either_clock(self):
+        check = SimpleNamespace(connected=True, last_seen={}, battery_voltage=None)
+        msg = BatteryState()
+        msg.header.stamp.sec = 10
+        with patch("time.monotonic", return_value=20):
+            for value in (0.0, -1.0, math.nan, math.inf):
+                with self.subTest(value=value):
+                    msg.voltage = 12.0
+                    Selfcheck._battery(check, msg)
+                    msg.voltage = value
+                    Selfcheck._battery(check, msg)
+                    self.assertIsNone(check.battery_voltage)
+                    ok, detail = Selfcheck.stream_status(check, "battery", 20, 10_000_000_000)
+                    self.assertFalse(ok)
+                    self.assertIn("invalid voltage", detail)
+                    self.assertIn("/mavros/battery", detail)
+                    self.assertIn("age", detail)
+            for value, expected in ((10.0, False), (10.5, True), (12.0, True)):
+                msg.voltage = value
+                Selfcheck._battery(check, msg)
+                ok, detail = Selfcheck.stream_status(check, "battery", 20, 10_000_000_000)
+                self.assertEqual(ok, expected, detail)
+        self.assertTrue(Selfcheck.stream_status(check, "battery", 22.01, 12_010_000_000)[0])
+        for now, stamp_now in ((23, 10), (20, 13), (20, 9)):
+            ok, detail = Selfcheck.stream_status(check, "battery", now, stamp_now * 10**9)
+            self.assertFalse(ok, detail)
+            self.assertIn("stale", detail)
+
+    def test_battery_cache_does_not_cross_a_disconnect(self):
+        check = SimpleNamespace(connected=True, last_seen={}, received=set(), rtt_samples=deque(),
+                                params={}, param_future=None, battery_voltage=None)
+        msg = BatteryState(voltage=12.0)
+        msg.header.stamp.sec = 10
+        with patch("time.monotonic", return_value=20):
+            Selfcheck._battery(check, msg)
+            self.assertEqual(check.battery_voltage, 12.0)
+            Selfcheck._state(check, State(connected=False))
+            self.assertIsNone(check.battery_voltage)
+            Selfcheck._battery(check, msg)
+            Selfcheck._state(check, State(connected=True))
+            self.assertFalse(Selfcheck.stream_status(check, "battery", 20, 10_000_000_000)[0])
+            Selfcheck._battery(check, msg)
+            self.assertTrue(Selfcheck.stream_status(check, "battery", 20, 10_000_000_000)[0])
+
     def test_timesync_requires_distinct_recent_responses(self):
         for stamps, expected in (((970, 980, 990), True), ((970, 970, 970), False),
                                  ((970, 990, 980), False), ((1, 2, 3), False),

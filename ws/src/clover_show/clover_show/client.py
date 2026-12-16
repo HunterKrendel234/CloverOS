@@ -209,6 +209,8 @@ class CloverShowNode(Node):
         self._emergency = False
         self.battery_state: BatteryState | None = None
         self._battery_received = -math.inf
+        self._telemetry_lock = threading.Lock()
+        self._sensor_session = 0
         self._next_sensor_check = 0.0
         self._calibration = "NO_INFO"
         self._battery_params = [None] * 3
@@ -338,6 +340,16 @@ class CloverShowNode(Node):
         self.static_broadcaster.sendTransform(message)
 
     def telemetry(self) -> dict[str, Any]:
+        # A requested snapshot and the periodic sampler share the sensor cache.
+        # Do not expose a half-refreshed pair of calibration and battery parameters.
+        with self._telemetry_lock:
+            session = self.network.session
+            if self._sensor_session != session:
+                self._sensor_session = session
+                self._next_sensor_check = 0.0
+            return self._collect_telemetry()
+
+    def _collect_telemetry(self) -> dict[str, Any]:
         state = self.connected_state()
         frame_id = self.config.flight_frame_id
         telemetry = self.control.get_telemetry(frame_id) if state else None
@@ -356,9 +368,10 @@ class CloverShowNode(Node):
                               "error: can't get start pos in animation", math.nan]
         now = time.monotonic()
         if state and now >= self._next_sensor_check:
+            calibration = self.calibration_status()
+            battery_params = self.control.get_params("BAT_V_EMPTY", "BAT_V_CHARGED", "BAT_N_CELLS")
+            self._calibration, self._battery_params = calibration, battery_params
             self._next_sensor_check = now + 5.0
-            self._calibration = self.calibration_status()
-            self._battery_params = self.control.get_params("BAT_V_EMPTY", "BAT_V_CHARGED", "BAT_N_CELLS")
         elif not state:
             self._next_sensor_check = 0.0
             self._battery_params = [None] * 3
@@ -655,22 +668,29 @@ class ShowNetworkClient:
         self._discovered: tuple[str, int] | None = None
         self._discovery_event = threading.Event()
         self._stop_event = threading.Event()
-        self._last_telemetry = 0.0
+        self._connection = threading.Condition()
+        self._send_lock = threading.Lock()
+        self.session = 0
+        self._revision = 0
         self._thread: threading.Thread | None = None
         self._discovery_thread: threading.Thread | None = None
+        self._telemetry_thread: threading.Thread | None = None
 
     def start(self) -> None:
         self._thread = threading.Thread(target=self._run, name="clever-show-network", daemon=True)
         self._thread.start()
         self._discovery_thread = threading.Thread(target=self._discover, name="clever-show-discovery", daemon=True)
         self._discovery_thread.start()
+        self._telemetry_thread = threading.Thread(
+            target=self._transmit_telemetry, name="clever-show-telemetry", daemon=True)
+        self._telemetry_thread.start()
 
     def stop(self) -> None:
         self._stop_event.set()
         self._discovery_event.set()
         self._close_socket()
-        for thread in (self._thread, self._discovery_thread):
-            if thread and thread.is_alive():
+        for thread in (self._thread, self._discovery_thread, self._telemetry_thread):
+            if thread and thread is not threading.current_thread() and thread.is_alive():
                 thread.join()
 
     def _running(self) -> bool:
@@ -753,16 +773,17 @@ class ShowNetworkClient:
             if sock is None:
                 self._discovery_event.wait(2.0)
                 continue
-            if not self._running():
-                sock.close()
-                break
-            self.server_socket = sock
-            self.connected = True
+            with self._connection:
+                if not self._running():
+                    sock.close()
+                    break
+                self.session += 1
+                self.server_socket = sock
+                self.connected = True
+                self._connection.notify_all()
             decoder = StreamDecoder()
-            self._last_telemetry = 0.0
             try:
                 while self._running():
-                    self._transmit_telemetry()
                     try:
                         data = sock.recv(max(1024, int(self.config.server_buffer_size)))
                     except socket.timeout:
@@ -770,8 +791,14 @@ class ShowNetworkClient:
                     if not data or not self._running():
                         break
                     for header, content in decoder.feed(data):
+                        # A send failure can invalidate a stream while decoded
+                        # requests are still buffered. Recheck before dispatch.
+                        with self._connection:
+                            if sock is not self.server_socket or not self._running():
+                                break
+                            session = self.session
                         try:
-                            self._process_message(header, content)
+                            self._process_message(header, content, session=session)
                         except Exception as exc:
                             if self._running():
                                 self.node.get_logger().error(f"Clever Show message handling failed: {exc}")
@@ -779,12 +806,15 @@ class ShowNetworkClient:
                 if self._running():
                     self.node.get_logger().warning(f"Clever Show connection reset: {exc}")
             finally:
-                self.connected = False
-                self._close_socket()
-        self.connected = False
+                self._close_socket(sock)
 
-    def _close_socket(self) -> None:
-        sock, self.server_socket = self.server_socket, None
+    def _close_socket(self, expected: socket.socket | None = None) -> None:
+        with self._connection:
+            if expected is not None and self.server_socket is not expected:
+                return
+            sock, self.server_socket = self.server_socket, None
+            self.connected = False
+            self._connection.notify_all()
         if sock is not None:
             try:
                 sock.shutdown(socket.SHUT_RDWR)
@@ -793,27 +823,86 @@ class ShowNetworkClient:
             sock.close()
 
     def _transmit_telemetry(self) -> None:
-        frequency = float(self.config.telemetry_frequency)
-        if not self.config.telemetry_transmit or frequency <= 0.0:
-            return
-        now = time.monotonic()
-        if now - self._last_telemetry < 1.0 / frequency:
-            return
-        self._last_telemetry = now
-        self._send(create_action_message("telemetry", kwargs={"value": self.node.telemetry()}))
+        last_session, last_frequency, due = 0, 0.0, 0.0
+        while self._running():
+            with self._connection:
+                sock = self.server_socket
+                frequency = float(self.config.telemetry_frequency)
+                if not self._running():
+                    return
+                if self._revision % 2:
+                    self._connection.wait(0.25)
+                    continue
+                if sock is None or not self.config.telemetry_transmit or frequency <= 0.0:
+                    last_frequency = 0.0
+                    self._connection.wait(0.25)
+                    continue
+                now = time.monotonic()
+                if last_session == self.session and last_frequency == frequency and now < due:
+                    self._connection.wait(min(due - now, 0.25))
+                    continue
+                # One sample at a time. Never accumulate missed periods or queue stale packets.
+                last_session, last_frequency = self.session, frequency
+                revision = self._revision
+                due = now + 1.0 / frequency
+            try:
+                config, animation = self.config.data, self.node.animation
+                snapshot = self.node.telemetry()
+                if config is self.config.data and animation is self.node.animation:
+                    packet = create_action_message("telemetry", kwargs={"value": snapshot})
+                    self._send(packet, expected=sock, revision=revision)
+            except Exception as exc:
+                if self._running():
+                    self.node.get_logger().warning(f"Could not collect Clever Show telemetry: {exc}")
+                    self._stop_event.wait(0.25)
 
-    def _send(self, packet: bytes) -> None:
-        sock = self.server_socket
-        if not sock:
+    def _send(self, packet: bytes, *, expected: socket.socket | None = None,
+              revision: int | None = None) -> None:
+        # Serialize complete frames. Closing a blocked socket must not require this lock.
+        with self._send_lock:
+            with self._connection:
+                sock = self.server_socket
+                if sock is None or not self._running() or (expected is not None and sock is not expected):
+                    return
+                if revision is not None and (self._revision != revision or not self.config.telemetry_transmit):
+                    return
+            try:
+                sock.sendall(packet)
+            except OSError as exc:
+                if self._running():
+                    self.node.get_logger().warning(f"Could not send to Clever Show server: {exc}")
+                self._close_socket(sock)
+
+    def _process_message(self, header: dict[str, Any], content: Any,
+                         *, session: int | None = None) -> None:
+        kind = header.get("message-type")
+        # A single reader handles requests and configuration. An odd revision
+        # suppresses sampling across a reload or an explicit telemetry reply.
+        # Pending background frames are checked again under the write lock.
+        updating = (
+            kind == "message" and header.get("action") in (
+                "config", "filetransfer", "id", "update_animation", "move_start",
+                "reset_start", "set_z_to_ground", "reset_z_offset")
+        ) or (
+            kind == "request" and isinstance(content, dict)
+            and (content.get("requested_value") == "telemetry"
+                 or (content.get("requested_value") == "id" and (content.get("kwargs") or {}).get("new_id") is not None))
+        )
+        if not updating:
+            self._dispatch_message(header, content)
             return
+        with self._send_lock, self._connection:
+            if session is not None and (session != self.session or not self.connected or not self._running()):
+                return
+            self._revision += 1
         try:
-            sock.sendall(packet)
-        except OSError as exc:
-            if self._running():
-                self.node.get_logger().warning(f"Could not send to Clever Show server: {exc}")
-            self._close_socket()
+            self._dispatch_message(header, content)
+        finally:
+            with self._connection:
+                self._revision += 1
+                self._connection.notify_all()
 
-    def _process_message(self, header: dict[str, Any], content: Any) -> None:
+    def _dispatch_message(self, header: dict[str, Any], content: Any) -> None:
         kind = header.get("message-type")
         if kind == "request":
             self._request(header, content)

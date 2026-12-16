@@ -26,6 +26,9 @@ class _CompatRuntime:
         self._signals_installed = False
         self._initialized_name: str | None = None
         self._params: dict[str, Any] = {}
+        self._pending_private: dict[str, Any] = {}
+        self._param_prefix: str | None = None
+        self._param_node: Any = None
         self._atexit_registered = False
 
     @staticmethod
@@ -60,6 +63,8 @@ class _CompatRuntime:
             self._initialized_name = node_name
             self._callback_group = ReentrantCallbackGroup()
             self._node = Node(node_name)
+            self._param_prefix = self._node.get_fully_qualified_name()
+            self._param_node = self._node
             self._executor = MultiThreadedExecutor(num_threads=4)
             self._executor.add_node(self._node)
             self._shutdown_event.clear()
@@ -76,6 +81,12 @@ class _CompatRuntime:
             if not self._atexit_registered:
                 atexit.register(self.shutdown)
                 self._atexit_registered = True
+            if self._pending_private:
+                # Bind pre-init values once, after namespace and name remapping.
+                prefix = self._param_prefix
+                for suffix, value in self._pending_private.items():
+                    self._params.setdefault(f"{prefix}/{suffix}" if suffix else prefix, value)
+                self._pending_private.clear()
             return self._node
 
     def _spin_loop(self, executor: Any, node: Any) -> None:
@@ -90,6 +101,9 @@ class _CompatRuntime:
                         break
                     time.sleep(0.05)
         finally:
+            with self._lock:
+                if self._param_node is node:
+                    self._param_node = None
             # Retire only this session, outside the runtime lock. A callback may
             # already be starting a new session while spin_once returns.
             try:
@@ -172,6 +186,8 @@ class _CompatRuntime:
             thread = self._spin_thread
             self._executor = None
             self._node = None
+            self._param_node = None
+            self._param_prefix = None
             self._spin_thread = None
 
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
@@ -198,33 +214,52 @@ class _CompatRuntime:
             with self._lock:
                 self._shutdown_waiters.discard(event)
 
+    def _param_target(self, name: str) -> tuple[dict[str, Any], str, str]:
+        """Return local storage, its key and the optional declared ROS 2 name.
+
+        Caller holds _lock. A parameter lookup must never create a node.
+        """
+        name = str(name)
+        prefix = self._param_prefix
+        if name.startswith("~"):
+            suffix = name[1:].lstrip("/")
+            if prefix is None:
+                return self._pending_private, suffix, ""
+            return self._params, f"{prefix}/{suffix}" if suffix else prefix, suffix
+        key = "/" + name.lstrip("/")
+        if prefix and key.startswith(f"{prefix}/"):
+            return self._params, key, key[len(prefix) + 1:]
+        return self._params, key, key.lstrip("/")
+
     def get_param(self, name: str, default: Any = ...):
-        key = "/" + str(name).lstrip("/")
-        if key in self._params:
-            return self._params[key]
-        if self._node is not None:
-            short = key.lstrip("/")
-            if self._node.has_parameter(short):
-                return self._node.get_parameter(short).value
+        with self._lock:
+            values, key, short = self._param_target(name)
+            if key in values:
+                return values[key]
+            node = self._param_node
+            if short and node is not None and not self._shutdown_event.is_set() and node.has_parameter(short):
+                return node.get_parameter(short).value
         if default is not ...:
             return default
         raise KeyError(name)
 
     def set_param(self, name: str, value: Any) -> None:
-        key = "/" + str(name).lstrip("/")
-        self._params[key] = value
+        with self._lock:
+            values, key, _ = self._param_target(name)
+            values[key] = value
 
     def has_param(self, name: str) -> bool:
-        key = "/" + str(name).lstrip("/")
-        if key in self._params:
-            return True
-        if self._node is not None:
-            return self._node.has_parameter(key.lstrip("/"))
-        return False
+        with self._lock:
+            values, key, short = self._param_target(name)
+            node = self._param_node
+            return key in values or bool(
+                short and node is not None and not self._shutdown_event.is_set() and node.has_parameter(short)
+            )
 
     def delete_param(self, name: str) -> None:
-        key = "/" + str(name).lstrip("/")
-        self._params.pop(key, None)
+        with self._lock:
+            values, key, _ = self._param_target(name)
+            values.pop(key, None)
 
 
 RUNTIME = _CompatRuntime()

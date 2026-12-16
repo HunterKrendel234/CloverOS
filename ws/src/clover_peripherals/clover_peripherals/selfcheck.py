@@ -130,6 +130,8 @@ class Selfcheck(Node):
         if self.connected and not message.connected:
             self.received.discard("pose")
             self.last_seen.pop("pose", None)
+            self.last_seen.pop("battery", None)
+            self.battery_voltage = None
             self.local_pose = None
             self.vision_pose = None
             self.vision_warned = False
@@ -143,8 +145,11 @@ class Selfcheck(Node):
         self.mode = str(message.mode or "")
 
     def _battery(self, message: BatteryState) -> None:
-        if math.isfinite(message.voltage) and message.voltage > 0.0:
-            self.battery_voltage = float(message.voltage)
+        if not self.connected:
+            return
+        self.last_seen["battery"] = (time.monotonic(), _stamp_ns(message))
+        value = float(message.voltage)
+        self.battery_voltage = value if math.isfinite(value) and value > 0.0 else None
 
     def _range(self, message: Range) -> None:
         self.range_samples.append((time.monotonic(), message))
@@ -360,16 +365,22 @@ class Selfcheck(Node):
 
     def stream_status(self, name: str, now: float, ros_now_ns: int) -> tuple[bool, str]:
         topic = {"mavros": "/mavros/state", "pose": "/mavros/local_position/pose",
-                 "camera": "/main_camera/image_raw"}[name]
+                 "camera": "/main_camera/image_raw", "battery": "/mavros/battery"}[name]
         if name not in self.last_seen:
             return False, f"no data on {topic}, age unknown"
         received, stamp = self.last_seen[name]
         delay = (ros_now_ns - stamp) / 1e9
         detail = f"{topic}, receipt {_age(now, received)}, stamp age {delay:.2f} s"
-        if stamp <= 0 or not -0.05 <= delay <= SAMPLE_WINDOW_SEC or now - received > SAMPLE_WINDOW_SEC:
+        # Battery messages may arrive at 0.5 Hz. Allow for ordinary delivery jitter.
+        window = 2.5 if name == "battery" else SAMPLE_WINDOW_SEC
+        if stamp <= 0 or not -0.05 <= delay <= window or now - received > window:
             return False, f"stale or invalid timestamp ({detail})"
         if name == "mavros" and not self.connected:
             return False, f"FCU disconnected ({detail})"
+        if name == "battery":
+            if self.battery_voltage is None:
+                return False, f"invalid voltage ({detail})"
+            return self.battery_voltage >= 10.5, f"{self.battery_voltage:.2f} V ({detail})"
         if name == "pose" and name not in self.received:
             return False, f"invalid local pose ({detail})"
         if name == "camera" and (name not in self.received or not self.camera_size or min(self.camera_size) <= 0):
@@ -505,8 +516,8 @@ def main(args: list[str] | None = None) -> int:
         estimator_ok = _report_estimator(node.params)
         timesync_ok, timesync_detail = node.timesync_status(now, ros_now_ns)
         report(timesync_ok, "Timesync", timesync_detail)
-        if node.battery_voltage is not None:
-            report(node.battery_voltage >= 10.5, "Battery", f"{node.battery_voltage:.2f} V", warn_only=True)
+        battery_ok, battery_detail = node.stream_status("battery", now, ros_now_ns)
+        report(battery_ok, "Battery", battery_detail, warn_only=True)
         cam_ok, cam_detail = node.stream_status("camera", now, ros_now_ns)
         if node.camera_size:
             cam_detail += f", {node.camera_size[0]}x{node.camera_size[1]}"
