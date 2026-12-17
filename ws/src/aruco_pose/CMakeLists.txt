@@ -10,6 +10,8 @@ find_package(cv_bridge REQUIRED)
 find_package(clover_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(OpenCV REQUIRED COMPONENTS core imgproc calib3d aruco)
+find_package(message_filters REQUIRED)
+find_package(visualization_msgs REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_components REQUIRED)
 find_package(sensor_msgs REQUIRED)
@@ -28,6 +30,8 @@ ament_target_dependencies(aruco_pose_components
   clover_msgs
   geometry_msgs
   rclcpp
+  message_filters
+  visualization_msgs
   rclcpp_components
   sensor_msgs
   tf2

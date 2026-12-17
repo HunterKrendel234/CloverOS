@@ -119,7 +119,7 @@ def _launch_camera(context, *args, **kwargs):
 
     camera_enabled = bool(features.get("camera", True))
     aruco_enabled = bool(features.get("aruco", False))
-    aruco_detect_enabled = aruco_enabled and bool(features.get("aruco_detect", False))
+    aruco_detect_enabled = aruco_enabled and bool(features.get("aruco_detect", True))
     aruco_map_enabled = aruco_enabled and bool(features.get("aruco_map", False))
     # Prefer aruco_vpe and keep vpe_publisher as a fallback for older configs.
     vpe_enabled = (
@@ -129,7 +129,8 @@ def _launch_camera(context, *args, **kwargs):
         and bool(features.get("aruco_vpe", features.get("vpe_publisher", False)))
     )
     vpe = dict(config.get("vpe_publisher", {}) or {})
-    force_init = bool(vpe.get("force_init", vpe.get("publish_zero", False)))
+    force_init = bool(vpe.get("force_init", vpe.get("publish_zero", True)))
+    vpe["force_init"] = force_init
     optical_flow_enabled = bool(features.get("optical_flow", True))
 
     led_nodes = []
@@ -202,6 +203,9 @@ def _launch_camera(context, *args, **kwargs):
         bringup_share = Path(get_package_share_directory("clover_bringup"))
         camera_ros_params.setdefault("width", 960)
         camera_ros_params.setdefault("height", 720)
+        camera_ros_params.setdefault("format", "YUYV")
+        camera_ros_params.setdefault("FrameDurationLimits", [33333, 33333])
+        camera_ros_params.setdefault("use_node_time", False)
         camera_info_url = _resolve_camera_info_url(camera_ros_params, bringup_share)
         camera_ros_params.pop("camera_info_file", None)
         if camera_info_url:
@@ -282,7 +286,10 @@ def _launch_camera(context, *args, **kwargs):
                 aruco_detect["known_vertical"] = ""
             if ceiling_flip:
                 aruco_detect["flip_vertical"] = True
-            aruco_detect["use_map_markers"] = bool(aruco_map_enabled)
+            aruco_detect.setdefault("cornerRefinementMethod", 1)
+            aruco_detect.setdefault("minMarkerPerimeterRate", 0.075)
+            aruco_detect.setdefault("transform_timeout", 0.1)
+            aruco_detect["use_map_markers"] = aruco_map_enabled and aruco_detect.get("use_map_markers", True)
             components.append(
                 ComposableNode(
                     package="aruco_pose",
@@ -295,7 +302,9 @@ def _launch_camera(context, *args, **kwargs):
 
         if optical_flow_enabled:
             optical_flow = dict(config.get("optical_flow", {}) or {})
-            optical_flow.setdefault("disable_on_vpe", vpe_enabled)
+            optical_flow.setdefault("disable_on_vpe", True)
+            optical_flow.setdefault("calc_flow_gyro", True)
+            optical_flow.setdefault("roi_rad", 0.8)
             components.append(
                 ComposableNode(
                     package="clover_core",
@@ -344,10 +353,9 @@ def _launch_camera(context, *args, **kwargs):
         if vpe_enabled:
             vpe_remappings.append(("/vpe_publisher/pose_cov", "/aruco_map/pose"))
             vpe["frame_id"] = "aruco_map_detected"
-            vpe.setdefault("offset_frame_id", "aruco_map")
         else:
             vpe["frame_id"] = ""
-            vpe["offset_frame_id"] = ""
+        vpe.setdefault("offset_frame_id", "aruco_map")
         components.append(
             ComposableNode(
                 package="clover_core",

@@ -24,6 +24,16 @@ from clover_compat_runtime._tf_patch import _quat_rotate_vec
 
 
 class CompatCoreTests(unittest.TestCase):
+    def test_clever_imports_all_clover_services(self) -> None:
+        from clever.srv import Navigate
+        from clever import srv as legacy
+        from clover import srv
+
+        self.assertIs(Navigate, srv.Navigate)
+        self.assertEqual(legacy.__all__, srv.__all__)
+        for name in srv.__all__:
+            self.assertIs(getattr(legacy, name), getattr(srv, name))
+
     def test_time_and_duration_arithmetic(self) -> None:
         t0 = rospy.Time(10, 500_000_000)
         t1 = rospy.Time.from_sec(12.25)

@@ -2,7 +2,8 @@
 # A cropped sensor mode or a different lens requires its own calibration.
 image_width: 960
 image_height: 720
-camera_name: main_camera_optical
+# camera_ros 0.8.1 derives this from the Pi 4 CSI path, output and raw stream.
+camera_name: ov5647__base_soc_i2c0mux_i2c_1_ov5647_36_960x720_1296x972_SGBRG10_CSI2P_RAW
 camera_matrix:
   rows: 3
   cols: 3

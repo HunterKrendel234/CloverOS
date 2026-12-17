@@ -1,15 +1,12 @@
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <functional>
 #include <future>
-#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <regex>
 #include <stdexcept>
 #include <string>
@@ -45,6 +42,7 @@
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
 #include <tf2/utils.hpp>
 #include <tf2_ros/buffer.hpp>
+#include <tf2_ros/static_transform_broadcaster.hpp>
 #include <tf2_ros/transform_broadcaster.hpp>
 #include <tf2_ros/transform_listener.hpp>
 #include <tf2_ros/qos.hpp>
@@ -75,7 +73,6 @@ class SimpleOffboardNode final : public rclcpp::Node
   using TransformStamped = geometry_msgs::msg::TransformStamped;
   using Vector3Stamped = geometry_msgs::msg::Vector3Stamped;
   using PositionTarget = mavros_msgs::msg::PositionTarget;
-  using SteadyClock = std::chrono::steady_clock;
 
   enum SetpointType : uint8_t {
     NONE = 0,
@@ -92,14 +89,6 @@ class SimpleOffboardNode final : public rclcpp::Node
 
   enum YawType : uint8_t { YAW_ANGLE = 0, YAW_RATE_MODE = 1, TOWARDS = 2 };
 
-  struct OffboardError : std::runtime_error
-  {
-    OffboardError(const char * reason, const char * message)
-    : std::runtime_error(message), reason(reason) {}
-
-    const char * reason;
-  };
-
 public:
   explicit SimpleOffboardNode(const rclcpp::NodeOptions & options)
   : Node("simple_offboard", options), tf_buffer_(get_clock())
@@ -114,25 +103,27 @@ public:
     terrain_frame_mode_ = declare_parameter<std::string>("terrain_frame_mode", "altitude");
     range_topic_ = declare_parameter<std::string>("range_topic", "/rangefinder/range");
     default_speed_ = declare_parameter<float>("default_speed", 0.5F);
-    auto_release_ = declare_parameter<bool>("auto_release", true);
+    declare_parameter<bool>("auto_release", true);
     land_only_in_offboard_ = declare_parameter<bool>("land_only_in_offboard", true);
     nav_from_sp_ = declare_parameter<bool>("nav_from_sp", true);
     check_kill_switch_ = declare_parameter<bool>("check_kill_switch", true);
-    state_timeout_sec_ = declare_parameter<double>("state_timeout", 3.0);
-    local_position_timeout_sec_ = declare_parameter<double>("local_position_timeout", 2.0);
-    velocity_timeout_sec_ = declare_parameter<double>("velocity_timeout", 2.0);
-    global_position_timeout_sec_ = declare_parameter<double>("global_position_timeout", 10.0);
-    battery_timeout_sec_ = declare_parameter<double>("battery_timeout", 2.0);
-    manual_control_timeout_sec_ = declare_parameter<double>("manual_control_timeout", 0.0);
-    transform_timeout_sec_ = declare_parameter<double>("transform_timeout", 0.5);
-    telemetry_transform_timeout_sec_ = declare_parameter<double>(
-      "telemetry_transform_timeout", 0.5);
-    offboard_timeout_sec_ = declare_parameter<double>("offboard_timeout", 3.0);
-    land_timeout_sec_ = declare_parameter<double>("land_timeout", 3.0);
-    arming_timeout_sec_ = declare_parameter<double>("arming_timeout", 4.0);
-    setpoint_rate_ = declare_parameter<double>("setpoint_rate", 30.0);
+    const auto timeout = [this](const char * name, double value) {
+        return rclcpp::Duration::from_seconds(declare_parameter<double>(name, value));
+      };
+    state_timeout_ = timeout("state_timeout", 3.0);
+    local_position_timeout_ = timeout("local_position_timeout", 2.0);
+    velocity_timeout_ = timeout("velocity_timeout", 2.0);
+    global_position_timeout_ = timeout("global_position_timeout", 10.0);
+    battery_timeout_ = timeout("battery_timeout", 2.0);
+    manual_control_timeout_ = timeout("manual_control_timeout", 0.0);
+    transform_timeout_ = timeout("transform_timeout", 0.5);
+    telemetry_transform_timeout_ = timeout("telemetry_transform_timeout", 0.5);
+    offboard_timeout_ = timeout("offboard_timeout", 3.0);
+    land_timeout_ = timeout("land_timeout", 3.0);
+    arming_timeout_ = timeout("arming_timeout", 4.0);
+    const auto setpoint_rate = declare_parameter<double>("setpoint_rate", 30.0);
 
-    if (setpoint_rate_ <= 0.0 || !std::isfinite(setpoint_rate_)) {
+    if (setpoint_rate <= 0.0 || !std::isfinite(setpoint_rate)) {
       throw std::invalid_argument("setpoint_rate must be a finite positive value");
     }
 
@@ -151,19 +142,7 @@ public:
       reference_frames_.insert({target_frame_, local_frame_});
     }
 
-    state_timeout_ = rclcpp::Duration::from_seconds(state_timeout_sec_);
-    local_position_timeout_ = rclcpp::Duration::from_seconds(local_position_timeout_sec_);
-    velocity_timeout_ = rclcpp::Duration::from_seconds(velocity_timeout_sec_);
-    global_position_timeout_ = rclcpp::Duration::from_seconds(global_position_timeout_sec_);
-    battery_timeout_ = rclcpp::Duration::from_seconds(battery_timeout_sec_);
-    manual_control_timeout_ = rclcpp::Duration::from_seconds(manual_control_timeout_sec_);
-    transform_timeout_ = rclcpp::Duration::from_seconds(transform_timeout_sec_);
-    telemetry_transform_timeout_ = rclcpp::Duration::from_seconds(
-      telemetry_transform_timeout_sec_);
-    offboard_timeout_ = rclcpp::Duration::from_seconds(offboard_timeout_sec_);
-    land_timeout_ = rclcpp::Duration::from_seconds(land_timeout_sec_);
-    arming_timeout_ = rclcpp::Duration::from_seconds(arming_timeout_sec_);
-
+    static_broadcaster_ = std::make_shared<tf2_ros::StaticTransformBroadcaster>(this);
     transform_broadcaster_ = std::make_shared<tf2_ros::TransformBroadcaster>(this);
 
     body_tf_.child_frame_id = body_frame_;
@@ -173,15 +152,10 @@ public:
     service_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
     timer_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
     telemetry_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
-    tf_group_ = create_callback_group(rclcpp::CallbackGroupType::Reentrant);
+    telemetry_service_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
     rclcpp::SubscriptionOptions subscription_options;
     subscription_options.callback_group = telemetry_group_;
-    rclcpp::SubscriptionOptions tf_options;
-    tf_options.callback_group = tf_group_;
-    transform_listener_ = std::make_shared<tf2_ros::TransformListener>(
-      tf_buffer_, this, false, tf2_ros::DynamicListenerQoS(), tf2_ros::StaticListenerQoS(),
-      tf_options, tf_options);
-    tf_buffer_.setUsingDedicatedThread(true);
+    transform_listener_ = std::make_shared<tf2_ros::TransformListener>(tf_buffer_, this, true);
 
     state_sub_ = create_subscription<mavros_msgs::msg::State>(
       topic("state"), rclcpp::SensorDataQoS(),
@@ -256,90 +230,34 @@ public:
     target_pub_ = create_publisher<clover_msgs::msg::NavTarget>(
       "/simple_offboard/target", rclcpp::QoS(1).transient_local());
 
-    get_telemetry_service_ = create_service<clover_msgs::srv::GetTelemetry>(
-      "get_telemetry",
-      [this](const clover_msgs::srv::GetTelemetry::Request::SharedPtr request,
-        clover_msgs::srv::GetTelemetry::Response::SharedPtr response) {
-        get_telemetry(*request, *response);
-      },
-      rclcpp::ServicesQoS(), service_group_);
-    navigate_service_ = create_service<clover_msgs::srv::Navigate>(
-      "navigate",
-      [this](const clover_msgs::srv::Navigate::Request::SharedPtr request,
-        clover_msgs::srv::Navigate::Response::SharedPtr response) {
-        navigate(*request, *response);
-      },
-      rclcpp::ServicesQoS(), service_group_);
-    navigate_global_service_ = create_service<clover_msgs::srv::NavigateGlobal>(
-      "navigate_global",
-      [this](const clover_msgs::srv::NavigateGlobal::Request::SharedPtr request,
-        clover_msgs::srv::NavigateGlobal::Response::SharedPtr response) {
-        navigate_global(*request, *response);
-      },
-      rclcpp::ServicesQoS(), service_group_);
-    set_altitude_service_ = create_service<clover_msgs::srv::SetAltitude>(
-      "set_altitude",
-      [this](const clover_msgs::srv::SetAltitude::Request::SharedPtr request,
-        clover_msgs::srv::SetAltitude::Response::SharedPtr response) {
-        set_altitude(*request, *response);
-      },
-      rclcpp::ServicesQoS(), service_group_);
-    set_yaw_service_ = create_service<clover_msgs::srv::SetYaw>(
-      "set_yaw",
-      [this](const clover_msgs::srv::SetYaw::Request::SharedPtr request,
-        clover_msgs::srv::SetYaw::Response::SharedPtr response) {
-        set_yaw(*request, *response);
-      },
-      rclcpp::ServicesQoS(), service_group_);
-    set_yaw_rate_service_ = create_service<clover_msgs::srv::SetYawRate>(
-      "set_yaw_rate",
-      [this](const clover_msgs::srv::SetYawRate::Request::SharedPtr request,
-        clover_msgs::srv::SetYawRate::Response::SharedPtr response) {
-        set_yaw_rate(*request, *response);
-      },
-      rclcpp::ServicesQoS(), service_group_);
-    set_position_service_ = create_service<clover_msgs::srv::SetPosition>(
-      "set_position",
-      [this](const clover_msgs::srv::SetPosition::Request::SharedPtr request,
-        clover_msgs::srv::SetPosition::Response::SharedPtr response) {
-        set_position(*request, *response);
-      },
-      rclcpp::ServicesQoS(), service_group_);
-    set_velocity_service_ = create_service<clover_msgs::srv::SetVelocity>(
-      "set_velocity",
-      [this](const clover_msgs::srv::SetVelocity::Request::SharedPtr request,
-        clover_msgs::srv::SetVelocity::Response::SharedPtr response) {
-        set_velocity(*request, *response);
-      },
-      rclcpp::ServicesQoS(), service_group_);
-    set_attitude_service_ = create_service<clover_msgs::srv::SetAttitude>(
-      "set_attitude",
-      [this](const clover_msgs::srv::SetAttitude::Request::SharedPtr request,
-        clover_msgs::srv::SetAttitude::Response::SharedPtr response) {
-        set_attitude(*request, *response);
-      },
-      rclcpp::ServicesQoS(), service_group_);
-    set_rates_service_ = create_service<clover_msgs::srv::SetRates>(
-      "set_rates",
-      [this](const clover_msgs::srv::SetRates::Request::SharedPtr request,
-        clover_msgs::srv::SetRates::Response::SharedPtr response) {
-        set_rates(*request, *response);
-      },
-      rclcpp::ServicesQoS(), service_group_);
-    land_service_ = create_service<std_srvs::srv::Trigger>(
-      "land", [this](const std_srvs::srv::Trigger::Request::SharedPtr request,
-        std_srvs::srv::Trigger::Response::SharedPtr response) { land(*request, *response); },
-      rclcpp::ServicesQoS(), service_group_);
-    release_service_ = create_service<std_srvs::srv::Trigger>(
-      "/simple_offboard/release",
-      [this](const std_srvs::srv::Trigger::Request::SharedPtr request,
-        std_srvs::srv::Trigger::Response::SharedPtr response) { release(*request, *response); },
-      rclcpp::ServicesQoS(), service_group_);
+    get_telemetry_service_ = service<clover_msgs::srv::GetTelemetry>(
+      "get_telemetry", &SimpleOffboardNode::get_telemetry, telemetry_service_group_);
+    navigate_service_ = service<clover_msgs::srv::Navigate>(
+      "navigate", &SimpleOffboardNode::navigate, service_group_);
+    navigate_global_service_ = service<clover_msgs::srv::NavigateGlobal>(
+      "navigate_global", &SimpleOffboardNode::navigate_global, service_group_);
+    set_altitude_service_ = service<clover_msgs::srv::SetAltitude>(
+      "set_altitude", &SimpleOffboardNode::set_altitude, service_group_);
+    set_yaw_service_ = service<clover_msgs::srv::SetYaw>(
+      "set_yaw", &SimpleOffboardNode::set_yaw, service_group_);
+    set_yaw_rate_service_ = service<clover_msgs::srv::SetYawRate>(
+      "set_yaw_rate", &SimpleOffboardNode::set_yaw_rate, service_group_);
+    set_position_service_ = service<clover_msgs::srv::SetPosition>(
+      "set_position", &SimpleOffboardNode::set_position, service_group_);
+    set_velocity_service_ = service<clover_msgs::srv::SetVelocity>(
+      "set_velocity", &SimpleOffboardNode::set_velocity, service_group_);
+    set_attitude_service_ = service<clover_msgs::srv::SetAttitude>(
+      "set_attitude", &SimpleOffboardNode::set_attitude, service_group_);
+    set_rates_service_ = service<clover_msgs::srv::SetRates>(
+      "set_rates", &SimpleOffboardNode::set_rates, service_group_);
+    land_service_ = service<std_srvs::srv::Trigger>(
+      "land", &SimpleOffboardNode::land, service_group_);
+    release_service_ = service<std_srvs::srv::Trigger>(
+      "/simple_offboard/release", &SimpleOffboardNode::release, service_group_);
 
     setpoint_timer_ = create_wall_timer(
-      std::chrono::duration<double>(1.0 / setpoint_rate_),
-      [this]() { publish_setpoint(); }, timer_group_);
-    setpoint_timer_->cancel();
+      std::chrono::duration<double>(1.0 / setpoint_rate),
+      [this]() { publish_setpoint(); }, timer_group_, false);
     position_msg_.header.frame_id = local_frame_;
     position_raw_msg_.header.frame_id = local_frame_;
     position_raw_msg_.coordinate_frame = PositionTarget::FRAME_LOCAL_NED;
@@ -351,6 +269,17 @@ public:
   }
 
 private:
+  template<typename Service, typename Callback>
+  typename rclcpp::Service<Service>::SharedPtr service(
+    const char * name, Callback callback, const rclcpp::CallbackGroup::SharedPtr & group)
+  {
+    return create_service<Service>(name,
+      [this, callback](typename Service::Request::SharedPtr request,
+        typename Service::Response::SharedPtr response) {
+        (this->*callback)(*request, *response);
+      }, rclcpp::ServicesQoS(), group);
+  }
+
   std::string topic(const std::string & suffix) const
   {
     return "/" + mavros_ns_ + "/" + suffix;
@@ -388,12 +317,6 @@ private:
     return timed_out(message.header, timeout);
   }
 
-  static double receipt_age(const std::optional<SteadyClock::time_point> & received)
-  {
-    return received ? std::chrono::duration<double>(SteadyClock::now() - *received).count() :
-           std::numeric_limits<double>::infinity();
-  }
-
   bool wait_transform(
     const std::string & target, const std::string & source,
     const rclcpp::Time & stamp, const rclcpp::Duration & timeout) const
@@ -403,50 +326,17 @@ private:
 
   void handle_state(const mavros_msgs::msg::State & state)
   {
-    mavros_msgs::msg::State previous;
+    bool disarmed;
     {
       std::lock_guard<std::mutex> lock(telemetry_mutex_);
-      previous = state_;
+      disarmed = state_.armed && !state.armed;
       state_ = state;
-      state_received_ = SteadyClock::now();
     }
-    const bool was_offboard = previous.mode == "OFFBOARD";
-    const bool offboard = state.mode == "OFFBOARD";
-    // Once in OFFBOARD, a heartbeat with the same arm state only refreshes telemetry.
-    if (state.connected && previous.connected && was_offboard && offboard &&
-      previous.armed == state.armed)
-    {
-      return;
-    }
-    std::lock_guard<std::recursive_mutex> lock(control_mutex_);
-    if (previous.mode != state.mode || previous.armed != state.armed ||
-      previous.connected != state.connected)
-    {
-      RCLCPP_INFO(get_logger(),
-        "event=fcu_state_changed previous_mode=%s mode=%s previous_armed=%d armed=%d "
-        "previous_connected=%d connected=%d",
-        previous.mode.c_str(), state.mode.c_str(), previous.armed, state.armed,
-        previous.connected, state.connected);
-    }
-    if (!offboard) {
+    std::lock_guard<std::mutex> lock(control_mutex_);
+    if (state.mode != "OFFBOARD") {
       nav_from_sp_flag_ = false;
     }
-    const bool exited_offboard = was_offboard && !offboard;
-    const bool disarmed = previous.armed && !state.armed;
-    const bool interrupted_transition = wait_armed_ &&
-      (disarmed || exited_offboard ||
-      (preoffboard_mode_ && state.mode != *preoffboard_mode_ && !offboard));
-    if (offboard) {
-      preoffboard_mode_.reset();
-    }
-    const bool released = auto_release_ && (exited_offboard || disarmed);
-    if ((!state.connected && setpoint_type_ != NONE) || interrupted_transition || released) {
-      const auto reason = !state.connected ? "fcu_disconnected" :
-        exited_offboard ? (land_request_pending_ && state.mode == "AUTO.LAND" ?
-        "land_accepted" : "fcu_exited_offboard") :
-        disarmed ? "fcu_disarmed" : "transition_aborted";
-      reset_setpoint_state("fcu_state", reason);
-    } else if (disarmed) {
+    if (disarmed) {
       deactivate_target();
     }
   }
@@ -456,7 +346,6 @@ private:
     {
       std::lock_guard<std::mutex> lock(telemetry_mutex_);
       local_position_ = pose;
-      local_position_received_ = SteadyClock::now();
     }
     if (body_frame_.empty()) {
       return;
@@ -481,18 +370,13 @@ private:
 
   void publish_terrain(double distance_m, const builtin_interfaces::msg::Time & stamp)
   {
-    // The range stream can arrive before MAVROS and the body broadcaster populate TF.
-    std::string tf_error;
-    if (!tf_buffer_.canTransform(local_frame_, body_frame_, tf2::TimePointZero, &tf_error)) {
-      return;
-    }
     try {
       auto transform = tf_buffer_.lookupTransform(
-        local_frame_, body_frame_, tf2::TimePointZero);
-      transform.header.stamp = stamp;
+        local_frame_, body_frame_, rclcpp::Time(stamp), rclcpp::Duration::from_seconds(0.1));
       transform.child_frame_id = terrain_frame_;
       transform.transform.translation.z -= distance_m;
-      transform_broadcaster_->sendTransform(transform);
+      std::lock_guard<std::mutex> lock(static_mutex_);
+      static_broadcaster_->sendTransform(transform);
     } catch (const tf2::TransformException & error) {
       RCLCPP_DEBUG(get_logger(), "Terrain transform unavailable: %s", error.what());
     }
@@ -507,25 +391,8 @@ private:
 
   void handle_range(const sensor_msgs::msg::Range & range)
   {
-    if (!std::isfinite(range.range) || range.range < range.min_range ||
-      range.range > range.max_range || range.header.frame_id.empty() ||
-      (range.header.stamp.sec == 0 && range.header.stamp.nanosec == 0))
-    {
-      return;
-    }
-    const rclcpp::Time stamp(range.header.stamp, get_clock()->get_clock_type());
-    try {
-      PointStamped ray_end;
-      ray_end.header = range.header;
-      ray_end.point.x = range.range;
-      const auto floor = tf_buffer_.transform(ray_end, local_frame_, 100ms);
-      auto terrain = tf_buffer_.lookupTransform(
-        local_frame_, body_frame_, stamp, rclcpp::Duration::from_seconds(0.1));
-      terrain.child_frame_id = terrain_frame_;
-      terrain.transform.translation.z = floor.point.z;
-      transform_broadcaster_->sendTransform(terrain);
-    } catch (const tf2::TransformException & error) {
-      RCLCPP_DEBUG(get_logger(), "Range terrain transform unavailable: %s", error.what());
+    if (std::isfinite(range.range)) {
+      publish_terrain(range.range, range.header.stamp);
     }
   }
 
@@ -533,7 +400,7 @@ private:
     const clover_msgs::srv::GetTelemetry::Request & request,
     clover_msgs::srv::GetTelemetry::Response & response)
   {
-    const rclcpp::Time latest(0, 0, get_clock()->get_clock_type());
+    const auto stamp = now();
     const std::string frame_id = request.frame_id.empty() ? local_frame_ : request.frame_id;
     response.frame_id = frame_id;
     response.x = response.y = response.z = NAN;
@@ -544,35 +411,25 @@ private:
     response.voltage = response.cell_voltage = NAN;
 
     mavros_msgs::msg::State state;
-    std::optional<SteadyClock::time_point> state_received;
     geometry_msgs::msg::TwistStamped velocity;
     sensor_msgs::msg::NavSatFix global_position;
     sensor_msgs::msg::BatteryState battery;
     {
       std::lock_guard<std::mutex> lock(telemetry_mutex_);
       state = state_;
-      state_received = state_received_;
       velocity = velocity_;
       global_position = global_position_;
       battery = battery_;
     }
-    if (receipt_age(state_received) <= state_timeout_.seconds()) {
+    if (!timed_out(state, state_timeout_)) {
       response.connected = state.connected;
       response.armed = state.armed;
       response.mode = state.mode;
     }
 
     try {
-      if (!tf_buffer_.canTransform(frame_id, fcu_frame_, latest)) {
-        wait_transform(frame_id, fcu_frame_, latest, telemetry_transform_timeout_);
-      }
-      auto transform = tf_buffer_.lookupTransform(frame_id, fcu_frame_, latest);
-      const auto & header = transform.header;
-      if ((header.stamp.sec != 0 || header.stamp.nanosec != 0) &&
-        timed_out(header, local_position_timeout_))
-      {
-        throw tf2::ExtrapolationException("Telemetry transform is stale");
-      }
+      const auto transform = tf_buffer_.lookupTransform(
+        frame_id, fcu_frame_, stamp, telemetry_transform_timeout_);
       response.x = transform.transform.translation.x;
       response.y = transform.transform.translation.y;
       response.z = transform.transform.translation.z;
@@ -590,14 +447,7 @@ private:
         Vector3Stamped input;
         input.header = velocity.header;
         input.vector = velocity.twist.linear;
-        const rclcpp::Time velocity_stamp(input.header.stamp, get_clock()->get_clock_type());
-        if (!tf_buffer_.canTransform(frame_id, input.header.frame_id, velocity_stamp)) {
-          input.header.stamp = latest;
-          if (!tf_buffer_.canTransform(frame_id, input.header.frame_id, latest)) {
-            wait_transform(frame_id, input.header.frame_id, latest, telemetry_transform_timeout_);
-          }
-        }
-        auto output = tf_buffer_.transform(input, frame_id);
+        auto output = tf_buffer_.transform(input, frame_id, tf_timeout(telemetry_transform_timeout_));
         response.vx = output.vector.x;
         response.vy = output.vector.y;
         response.vz = output.vector.z;
@@ -622,23 +472,12 @@ private:
 
   mavros_msgs::msg::State check_state()
   {
-    std::optional<SteadyClock::time_point> received;
-    mavros_msgs::msg::State state;
-    {
-      std::lock_guard<std::mutex> lock(telemetry_mutex_);
-      received = state_received_;
-      state = state_;
-    }
-    const auto age = receipt_age(received);
-    if (age > state_timeout_.seconds()) {
-      RCLCPP_WARN(get_logger(),
-        "MAVROS state callback age %.3f s (limit %.3f s, matched publishers %zu)",
-        age, state_timeout_.seconds(), state_sub_->get_publisher_count());
-      throw OffboardError("state_watchdog_timeout", "State timeout, check mavros settings");
+    const auto state = state_snapshot();
+    if (timed_out(state, state_timeout_)) {
+      throw std::runtime_error("State timeout, check mavros settings");
     }
     if (!state.connected) {
-      throw OffboardError(
-        "fcu_disconnected", "No connection to FCU, https://clover.coex.tech/connection");
+      throw std::runtime_error("No connection to FCU");
     }
     return state;
   }
@@ -676,11 +515,10 @@ private:
 
   void wait_for_state(
     const std::function<bool(const mavros_msgs::msg::State &)> & predicate,
-    const rclcpp::Time & start, const rclcpp::Duration & timeout, const std::string & description,
-    bool require_offboard = false)
+    const rclcpp::Time & start, const rclcpp::Duration & timeout, const std::string & description)
   {
     while (rclcpp::ok()) {
-      const auto state = require_offboard ? check_offboard_transition() : check_state();
+      const auto state = state_snapshot();
       if (predicate(state)) {
         return;
       }
@@ -697,99 +535,47 @@ private:
     throw std::runtime_error("ROS shutdown while waiting for FCU state");
   }
 
-  template<typename ClientT, typename RequestT>
-  typename ClientT::SharedFuture send_and_wait(
-    const typename RequestT::SharedPtr & request, const typename ClientT::SharedPtr & client,
-    const std::string & service_name, bool require_offboard = false)
+  template<typename Service>
+  typename Service::Response::SharedPtr call(
+    const typename rclcpp::Client<Service>::SharedPtr & client,
+    const typename Service::Request::SharedPtr & request)
   {
     if (!client->wait_for_service(1s)) {
-      throw std::runtime_error("Service unavailable: " + service_name);
+      throw std::runtime_error(std::string("Service unavailable: ") + client->get_service_name());
     }
-    auto future = [&]() {
-        std::lock_guard<std::recursive_mutex> lock(control_mutex_);
-        if (require_offboard) {
-          check_offboard_transition();
-        }
-        return client->async_send_request(request);
-      }();
-    if (future.wait_for(2s) != std::future_status::ready) {
+    auto future = client->async_send_request(request);
+    // Allow MAVROS its full five-second COMMAND_ACK window.
+    if (future.wait_for(6s) != std::future_status::ready) {
       client->remove_pending_request(future.request_id);
-      throw std::runtime_error("Timed out calling " + service_name);
+      throw std::runtime_error(std::string("Timed out calling ") + client->get_service_name());
     }
-    return future.future.share();
+    return future.get();
   }
 
-  mavros_msgs::msg::State check_offboard_transition(bool allow_prestream = false)
+  void set_mode(const std::string & mode)
   {
-    std::lock_guard<std::recursive_mutex> lock(control_mutex_);
-    const auto state = check_state();
-    if (!wait_armed_ || setpoint_type_ == NONE ||
-      (state.mode != "OFFBOARD" &&
-      !(allow_prestream && preoffboard_mode_ && state.mode == *preoffboard_mode_)))
-    {
-      throw OffboardError("transition_aborted", "OFFBOARD transition was cancelled");
+    auto request = std::make_shared<mavros_msgs::srv::SetMode::Request>();
+    request->custom_mode = mode;
+    if (!call<mavros_msgs::srv::SetMode>(set_mode_client_, request)->mode_sent) {
+      throw std::runtime_error("Can't send set_mode request");
     }
-    return state;
   }
 
   void offboard_and_arm()
   {
-    auto state = check_offboard_transition(true);
-    if (state.mode != "OFFBOARD") {
+    if (state_snapshot().mode != "OFFBOARD") {
       const auto start = now();
-      RCLCPP_INFO(get_logger(), "switch to OFFBOARD");
-      auto request = std::make_shared<mavros_msgs::srv::SetMode::Request>();
-      request->custom_mode = "OFFBOARD";
-      constexpr auto retry_interval = 300ms;
-      SteadyClock::time_point next_request{};
-      std::optional<int64_t> request_id;
-      try {
-        while (rclcpp::ok() && (now() - start) <= offboard_timeout_) {
-          {
-            std::lock_guard<std::recursive_mutex> lock(control_mutex_);
-            if (check_offboard_transition(true).mode == "OFFBOARD") {
-              preoffboard_mode_.reset();
-              break;
-            }
-            const auto tick = SteadyClock::now();
-            if (setpoint_stream_started_ && tick - *setpoint_stream_started_ >= retry_interval &&
-              tick >= next_request && set_mode_client_->service_is_ready())
-            {
-              if (request_id) {
-                set_mode_client_->remove_pending_request(*request_id);
-                request_id.reset();
-              }
-              request_id = set_mode_client_->async_send_request(request).request_id;
-              next_request = tick + retry_interval;
-            }
-          }
-          std::this_thread::sleep_for(20ms);
-        }
-      } catch (...) {
-        if (request_id) {
-          set_mode_client_->remove_pending_request(*request_id);
-        }
-        throw;
-      }
-      if (request_id) {
-        set_mode_client_->remove_pending_request(*request_id);
-      }
-      wait_for_state([](const auto & value) {return value.mode == "OFFBOARD";}, start,
-        offboard_timeout_, "OFFBOARD timed out");
+      set_mode("OFFBOARD");
+      wait_for_state([](const auto & state) {return state.mode == "OFFBOARD";},
+        start, offboard_timeout_, "OFFBOARD timed out");
     }
-    state = check_offboard_transition();
-    if (!state.armed) {
+    if (!state_snapshot().armed) {
       const auto start = now();
-      RCLCPP_INFO(get_logger(), "arming");
       auto request = std::make_shared<mavros_msgs::srv::CommandBool::Request>();
       request->value = true;
-      auto future = send_and_wait<rclcpp::Client<mavros_msgs::srv::CommandBool>,
-        mavros_msgs::srv::CommandBool::Request>(request, arming_client_, topic("cmd/arming"), true);
-      if (!future.get()->success) {
-        throw std::runtime_error("FCU rejected arming request");
-      }
-      wait_for_state([](const auto & value) {return value.armed;}, start,
-        arming_timeout_, "Arming timed out", true);
+      call<mavros_msgs::srv::CommandBool>(arming_client_, request);
+      wait_for_state([](const auto & state) {return state.armed;}, start,
+        arming_timeout_, "Arming timed out");
     }
   }
 
@@ -803,7 +589,7 @@ private:
     const auto earth = GeographicLib::Geodesic::WGS84();
     double distance_m, azimuth, unused_azimuth;
     earth.Inverse(global.latitude, global.longitude, latitude, longitude,
-      distance_m, azimuth, unused_azimuth);
+      distance_m, unused_azimuth, azimuth);
     const double radians = azimuth * M_PI / 180.0;
     const double x_offset = distance_m * std::sin(radians);
     const double y_offset = distance_m * std::cos(radians);
@@ -824,43 +610,32 @@ private:
     return pose;
   }
 
-  void publish_target_tf(const rclcpp::Time & stamp)
+  void publish_target_tf(const rclcpp::Time & stamp, bool command)
   {
     if (target_frame_.empty()) {
       return;
     }
+    const bool single = yaw_type_ != TOWARDS && setpoint_position_.header.frame_id == yaw_frame_id_ &&
+      setpoint_altitude_.header.frame_id == yaw_frame_id_;
+    if (single != command) {
+      return;
+    }
     tf2::Quaternion q;
-    q.setRPY(0.0, 0.0, yaw_local_);
-    target_tf_.header.frame_id = local_frame_;
+    q.setRPY(0, 0, single ? setpoint_yaw_ : yaw_local_);
+    target_tf_.header.frame_id = single ? yaw_frame_id_ : local_frame_;
     target_tf_.header.stamp = stamp;
-    target_tf_.transform.translation.x = setpoint_pose_local_.pose.position.x;
-    target_tf_.transform.translation.y = setpoint_pose_local_.pose.position.y;
-    target_tf_.transform.translation.z = setpoint_pose_local_.pose.position.z;
+    const auto & point = setpoint_pose_local_.pose.position;
+    target_tf_.transform.translation.x = single ? setpoint_position_.point.x : point.x;
+    target_tf_.transform.translation.y = single ? setpoint_position_.point.y : point.y;
+    target_tf_.transform.translation.z = single ? setpoint_altitude_.point.z : point.z;
     target_tf_.transform.rotation = tf2::toMsg(q);
-    transform_broadcaster_->sendTransform(target_tf_);
+    std::lock_guard<std::mutex> lock(static_mutex_);
+    static_broadcaster_->sendTransform(target_tf_);
   }
 
   static bool is_position_control(SetpointType type)
   {
     return type == NAVIGATE || type == NAVIGATE_GLOBAL || type == POSITION;
-  }
-
-  PoseStamped resolve_position(PointStamped position, PointStamped altitude)
-  {
-    position.header.stamp = altitude.header.stamp = builtin_interfaces::msg::Time{};
-    const auto xy = tf_buffer_.transform(position, local_frame_);
-    const auto z = tf_buffer_.transform(altitude, local_frame_);
-    PoseStamped pose;
-    pose.header = xy.header;
-    pose.pose.position = xy.point;
-    pose.pose.position.z = z.point.z;
-    return pose;
-  }
-
-  Vector3Stamped resolve_velocity(Vector3Stamped velocity)
-  {
-    velocity.header.stamp = builtin_interfaces::msg::Time{};
-    return tf_buffer_.transform(velocity, local_frame_);
   }
 
   float transform_yaw(
@@ -873,7 +648,7 @@ private:
     tf2::Quaternion q;
     q.setRPY(0.0, 0.0, yaw);
     quaternion.quaternion = tf2::toMsg(q);
-    return static_cast<float>(tf2::getYaw(tf_buffer_.transform(quaternion, target).quaternion));
+    return static_cast<float>(tf2::getYaw(tf_buffer_.transform(quaternion, target, 50ms).quaternion));
   }
 
   void publish(const rclcpp::Time & stamp)
@@ -884,53 +659,39 @@ private:
     position_raw_msg_.header.stamp = stamp;
 
     const bool position_control = is_position_control(setpoint_type_);
-    if (position_control) {
-      try {
-        setpoint_pose_local_ = resolve_position(setpoint_position_, setpoint_altitude_);
-      } catch (const tf2::TransformException & error) {
-        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 10000,
-          "can't transform position setpoint: %s", error.what());
-      }
-      if (setpoint_pose_local_.header.frame_id.empty()) {
-        return;
-      }
-    }
-
-    if (setpoint_type_ == VELOCITY) {
-      try {
-        setpoint_velocity_local_ = resolve_velocity(setpoint_velocity_);
-      } catch (const tf2::TransformException & error) {
-        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 10000,
-          "can't transform velocity: %s", error.what());
-      }
-      if (setpoint_velocity_local_.header.frame_id.empty()) {
-        return;
-      }
-    }
-
-    if (yaw_type_ == YAW_ANGLE) {
-      try {
-        yaw_local_ = transform_yaw(setpoint_yaw_, yaw_frame_id_, local_frame_, {});
-        yaw_local_valid_ = true;
-      } catch (const tf2::TransformException & error) {
-        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 10000,
-          "can't transform yaw setpoint: %s", error.what());
-        if (!yaw_local_valid_ && (position_control || setpoint_type_ == VELOCITY)) {
-          return;
+    // Each axis retains its own last transformed value if its frame is temporarily missing.
+    const auto transform = [this](auto update) {
+        try {
+          update();
+        } catch (const tf2::TransformException & error) {
+          RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 10000, "%s", error.what());
         }
-      }
+      };
+    if (position_control) {
+      setpoint_position_.header.stamp = setpoint_altitude_.header.stamp = stamp;
+      transform([&] {
+        const auto xy = tf_buffer_.transform(setpoint_position_, local_frame_, 50ms);
+        setpoint_pose_local_.header = xy.header;
+        setpoint_pose_local_.pose.position.x = xy.point.x;
+        setpoint_pose_local_.pose.position.y = xy.point.y;
+      });
+      transform([&] {
+        setpoint_pose_local_.pose.position.z =
+          tf_buffer_.transform(setpoint_altitude_, local_frame_, 50ms).point.z;
+      });
     }
-
-    if (!setpoint_stream_started_) {
-      setpoint_stream_started_ = SteadyClock::now();
+    if (setpoint_type_ == VELOCITY) {
+      setpoint_velocity_.header.stamp = stamp;
+      transform([&] {
+        setpoint_velocity_local_ = tf_buffer_.transform(setpoint_velocity_, local_frame_, 50ms);
+      });
+    }
+    if (yaw_type_ == YAW_ANGLE) {
+      transform([&] {yaw_local_ = transform_yaw(setpoint_yaw_, yaw_frame_id_, local_frame_, stamp);});
     }
 
     if (setpoint_type_ == NAVIGATE || setpoint_type_ == NAVIGATE_GLOBAL) {
-      Point start;
-      {
-        std::lock_guard<std::mutex> lock(telemetry_mutex_);
-        start = nav_start_.pose.position;
-      }
+      const auto & start = nav_start_.pose.position;
       const double route_distance = distance(start, setpoint_pose_local_.pose.position);
       const double route_time = route_distance / nav_speed_;
       double passed = route_time == 0.0 ? 1.0 :
@@ -949,7 +710,6 @@ private:
       if (yaw_type_ == TOWARDS) {
         yaw_local_ = std::atan2(position_msg_.pose.position.y - start.y,
           position_msg_.pose.position.x - start.x);
-        yaw_local_valid_ = true;
       }
       tf2::Quaternion q;
       q.setRPY(0.0, 0.0, yaw_local_);
@@ -987,10 +747,9 @@ private:
         setpoint_tf_.header.stamp = position_msg_.header.stamp;
         transform_broadcaster_->sendTransform(setpoint_tf_);
       }
-      // The goal can change even when the interpolated setpoint has a repeated timestamp.
-      publish_target_tf(stamp);
+      publish_target_tf(stamp, false);
       if (target_active_) {
-        update_nav_target();
+        publish_nav_target(true);
       }
     }
 
@@ -1034,25 +793,8 @@ private:
 
   void publish_setpoint()
   {
-    std::lock_guard<std::recursive_mutex> lock(control_mutex_);
-    if (setpoint_type_ == NONE) {
-      return;
-    }
-    try {
-      if (wait_armed_) {
-        check_offboard_transition(true);
-      } else {
-        const auto state = check_state();
-        if (state.mode != "OFFBOARD" || !state.armed) {
-          const auto reason = state.mode == "OFFBOARD" ? "fcu_disarmed" :
-            (land_request_pending_ && state.mode == "AUTO.LAND" ?
-            "land_accepted" : "fcu_exited_offboard");
-          reset_setpoint_state("setpoint_timer", reason);
-          return;
-        }
-      }
-    } catch (const OffboardError & error) {
-      reset_setpoint_state("setpoint_timer", error.reason, error.what());
+    std::lock_guard<std::mutex> lock(control_mutex_);
+    if (setpoint_timer_->is_canceled()) {
       return;
     }
     publish(now());
@@ -1094,14 +836,6 @@ private:
     state_pub_->publish(message);
   }
 
-  void publish_nav_target(bool active)
-  {
-    clover_msgs::msg::NavTarget target;
-    target.active = active;
-    target.frame_id = active ? active_target_frame_id_ : std::string();
-    target.marker_id = active ? active_target_marker_id_ : -1;
-    target_pub_->publish(target);
-  }
 
   int32_t marker_id_for_frame(const std::string & frame_id) const
   {
@@ -1117,35 +851,19 @@ private:
     }
   }
 
-  void update_nav_target()
+  void publish_nav_target(bool active)
   {
     clover_msgs::msg::NavTarget target;
-    target.active = true;
-    target.frame_id = active_target_frame_id_;
-    target.marker_id = active_target_marker_id_;
-    target.position_in_map.x = NAN;
-    target.position_in_map.y = NAN;
-    target.position_in_map.z = NAN;
-    PointStamped horizontal_target = setpoint_position_;
-    PointStamped altitude_target = setpoint_altitude_;
-    const rclcpp::Time latest(0, 0, get_clock()->get_clock_type());
-    horizontal_target.header.stamp = latest;
-    altitude_target.header.stamp = latest;
-    if (horizontal_target.header.frame_id.empty()) horizontal_target.header.frame_id = local_frame_;
-    if (altitude_target.header.frame_id.empty()) altitude_target.header.frame_id = local_frame_;
-    try {
-      if (horizontal_target.header.frame_id != "map") {
-        horizontal_target = tf_buffer_.transform(horizontal_target, std::string("map"));
+    target.active = active;
+    target.marker_id = active ? active_target_marker_id_ : -1;
+    if (active) {
+      target.frame_id = active_target_frame_id_;
+      try {
+        target.position_in_map = local_frame_ == "map" ? setpoint_pose_local_.pose.position :
+          tf_buffer_.transform(setpoint_pose_local_, "map").pose.position;
+      } catch (const tf2::TransformException &) {
+        target.position_in_map.x = target.position_in_map.y = target.position_in_map.z = NAN;
       }
-      if (altitude_target.header.frame_id != "map") {
-        altitude_target = tf_buffer_.transform(altitude_target, std::string("map"));
-      }
-      target.position_in_map.x = horizontal_target.point.x;
-      target.position_in_map.y = horizontal_target.point.y;
-      target.position_in_map.z = altitude_target.point.z;
-    } catch (const tf2::TransformException & error) {
-      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 10000,
-        "can't transform navigation target into map: %s", error.what());
     }
     target_pub_->publish(target);
   }
@@ -1153,8 +871,6 @@ private:
   void deactivate_target()
   {
     target_active_ = false;
-    active_target_frame_id_.clear();
-    active_target_marker_id_ = -1;
     publish_nav_target(false);
   }
 
@@ -1181,9 +897,6 @@ private:
     const auto stamp = now();
     success = false;
     try {
-      if (busy_.exchange(true)) {
-        throw std::runtime_error("Busy");
-      }
       check_state();
       if (auto_arm) {
         check_manual_control();
@@ -1217,22 +930,12 @@ private:
       if (request_type == NAVIGATE || request_type == NAVIGATE_GLOBAL) {
         sensor_msgs::msg::NavSatFix global;
         PoseStamped local;
-        std::optional<SteadyClock::time_point> local_received;
         {
           std::lock_guard<std::mutex> lock(telemetry_mutex_);
           global = global_position_;
           local = local_position_;
-          local_received = local_position_received_;
         }
-        const auto receive_age = receipt_age(local_received);
-        if (receive_age > local_position_timeout_.seconds() ||
-          timed_out(local, local_position_timeout_))
-        {
-          const auto stamp_age = (now() -
-            rclcpp::Time(local.header.stamp, get_clock()->get_clock_type())).seconds();
-          RCLCPP_WARN(get_logger(),
-            "MAVROS local pose callback age %.3f s, source stamp age %.3f s (limit %.3f s)",
-            receive_age, stamp_age, local_position_timeout_.seconds());
+        if (timed_out(local, local_position_timeout_)) {
           throw std::runtime_error("No local position, check settings");
         }
         if (speed < 0.0F) {
@@ -1265,7 +968,7 @@ private:
         y = static_cast<float>(xy_in_request_frame.pose.position.y);
       }
 
-      std::unique_lock<std::recursive_mutex> lock(control_mutex_);
+      std::unique_lock<std::mutex> lock(control_mutex_);
       if (std::isfinite(yaw_rate) && request_type > RATES && setpoint_type_ == ATTITUDE) {
         throw std::runtime_error("Yaw rate cannot be set in attitude mode.");
       }
@@ -1274,14 +977,7 @@ private:
       {
         throw std::runtime_error("Altitude cannot be set in velocity, attitude or rates mode.");
       }
-      const auto state = check_state();
-      if (!auto_arm && (state.mode != "OFFBOARD" || !state.armed)) {
-        reset_setpoint_state(
-          "command", state.mode == "OFFBOARD" ? "fcu_disarmed" : "fcu_exited_offboard");
-        throw std::runtime_error(state.mode != "OFFBOARD" ?
-          "Copter is not in OFFBOARD mode, use auto_arm?" :
-          "Copter is not armed, use auto_arm?");
-      }
+      const auto state = state_snapshot();
       const auto next_type = request_type <= RATES ? request_type : setpoint_type_;
       const bool position_control = is_position_control(next_type);
       const bool navigate_command = request_type == NAVIGATE || request_type == NAVIGATE_GLOBAL;
@@ -1360,23 +1056,6 @@ private:
       if (std::isfinite(yaw_rate)) {
         next_yaw_type = YAW_RATE_MODE;
       }
-      PoseStamped next_local_pose;
-      Vector3Stamped next_local_velocity;
-      if (position_control) {
-        next_local_pose = resolve_position(next_position, next_altitude);
-      } else if (next_type == VELOCITY) {
-        next_local_velocity = resolve_velocity(next_velocity);
-      }
-      std::optional<float> next_local_yaw;
-      if (next_yaw_type == YAW_ANGLE && (position_control || next_type == VELOCITY)) {
-        next_local_yaw = transform_yaw(next_yaw, next_yaw_frame, local_frame_, {});
-      }
-
-      const auto current_state = check_state();
-      if (current_state.mode != state.mode || current_state.armed != state.armed) {
-        throw std::runtime_error("FCU mode or arming state changed while preparing the setpoint");
-      }
-      const auto publish_stamp = now();
       setpoint_type_ = next_type;
       setpoint_position_ = std::move(next_position);
       setpoint_altitude_ = std::move(next_altitude);
@@ -1384,16 +1063,6 @@ private:
       yaw_frame_id_ = std::move(next_yaw_frame);
       setpoint_yaw_ = next_yaw;
       yaw_type_ = next_yaw_type;
-      setpoint_pose_local_ = std::move(next_local_pose);
-      setpoint_velocity_local_ = std::move(next_local_velocity);
-      if (to_auto_arm) {
-        setpoint_stream_started_.reset();
-        yaw_local_valid_ = false;
-      }
-      if (next_local_yaw) {
-        yaw_local_ = *next_local_yaw;
-        yaw_local_valid_ = true;
-      }
       if (request_type == NAVIGATE_GLOBAL) {
         setpoint_lat_ = latitude;
         setpoint_lon_ = longitude;
@@ -1405,7 +1074,6 @@ private:
         } else {
           nav_start_ = local;
         }
-        nav_start_.header.stamp = publish_stamp;
         if (!std::isnan(speed)) {
           nav_speed_ = speed;
         }
@@ -1423,10 +1091,6 @@ private:
       if (std::isfinite(thrust)) setpoint_thrust_ = thrust;
 
       wait_armed_ = auto_arm;
-      preoffboard_mode_.reset();
-      if (auto_arm && state.mode != "OFFBOARD") {
-        preoffboard_mode_ = state.mode;
-      }
       if (is_position_control(request_type)) {
         target_active_ = true;
         active_target_frame_id_ = frame_id;
@@ -1434,32 +1098,30 @@ private:
       } else if (next_type == VELOCITY || next_type == ATTITUDE || next_type == RATES) {
         deactivate_target();
       }
-      publish(publish_stamp);
-      setpoint_timer_->reset();
+      publish(stamp);
+      if (setpoint_timer_->is_canceled()) {
+        setpoint_timer_->reset();
+      }
+      if (is_position_control(setpoint_type_)) {
+        publish_target_tf(stamp, true);
+      }
       publish_state();
-      lock.unlock();
-
       if (auto_arm) {
-        try {
-          offboard_and_arm();
-          std::lock_guard<std::recursive_mutex> final_lock(control_mutex_);
-          check_offboard_transition();
-          wait_armed_ = false;
-          preoffboard_mode_.reset();
-        } catch (const OffboardError & error) {
-          reset_setpoint_state("auto_arm", error.reason, error.what());
-          throw;
-        } catch (const std::exception & error) {
-          reset_setpoint_state("auto_arm", "transition_aborted", error.what());
-          throw;
-        }
+        lock.unlock();
+        offboard_and_arm();
+        lock.lock();
+        wait_armed_ = false;
+      } else if (state.mode != "OFFBOARD" || !state.armed) {
+        setpoint_timer_->cancel();
+        deactivate_target();
+        throw std::runtime_error(state.mode != "OFFBOARD" ?
+          "Copter is not in OFFBOARD mode, use auto_arm?" : "Copter is not armed, use auto_arm?");
       }
       success = true;
     } catch (const std::exception & error) {
       response_message = error.what();
       RCLCPP_INFO(get_logger(), "%s", response_message.c_str());
     }
-    busy_.store(false);
     return true;
   }
 
@@ -1552,28 +1214,18 @@ private:
       request.thrust, NAN, "", request.auto_arm, response);
   }
 
-  void reset_setpoint_state(const char * source, const char * reason, const char * detail = "")
+  void stop_setpoints()
   {
-    std::lock_guard<std::recursive_mutex> lock(control_mutex_);
-    if (setpoint_type_ != NONE) {
-      const auto state = state_snapshot();
-      RCLCPP_INFO(get_logger(),
-        "event=setpoint_stream_stopped source=%s reason=%s mode=%s armed=%d connected=%d "
-        "transition_pending=%d detail=\"%s\"",
-        source, reason, state.mode.c_str(), state.armed, state.connected, wait_armed_, detail);
-    }
+    std::lock_guard<std::mutex> lock(control_mutex_);
     setpoint_timer_->cancel();
-    setpoint_stream_started_.reset();
     setpoint_type_ = NONE;
     nav_from_sp_flag_ = false;
     wait_armed_ = false;
-    preoffboard_mode_.reset();
     setpoint_position_.header.frame_id.clear();
     setpoint_altitude_.header.frame_id.clear();
     setpoint_pose_local_.header.frame_id.clear();
     setpoint_velocity_local_.header.frame_id.clear();
     yaw_frame_id_.clear();
-    yaw_local_valid_ = false;
     deactivate_target();
     publish_state();
   }
@@ -1581,68 +1233,43 @@ private:
   void land(
     const std_srvs::srv::Trigger::Request &, std_srvs::srv::Trigger::Response & response)
   {
-    if (busy_.exchange(true)) {
-      response.message = "Busy";
-      return;
-    }
     try {
       const auto state = check_state();
       if (land_only_in_offboard_ && state.mode != "OFFBOARD") {
         throw std::runtime_error("Copter is not in OFFBOARD mode");
       }
-      {
-        std::lock_guard<std::recursive_mutex> lock(control_mutex_);
-        land_request_pending_ = true;
-      }
-      auto request = std::make_shared<mavros_msgs::srv::SetMode::Request>();
-      request->custom_mode = "AUTO.LAND";
-      auto future = send_and_wait<rclcpp::Client<mavros_msgs::srv::SetMode>,
-        mavros_msgs::srv::SetMode::Request>(request, set_mode_client_, topic("set_mode"));
-      if (!future.get()->mode_sent) {
-        throw std::runtime_error("Can't send set_mode request");
-      }
+      set_mode("AUTO.LAND");
       const auto start = now();
       wait_for_state([](const auto & value) {return value.mode == "AUTO.LAND";}, start,
         land_timeout_, "Land request timed out");
-      reset_setpoint_state("land_service", "land_accepted");
+      stop_setpoints();
       response.success = true;
     } catch (const std::exception & error) {
       response.message = error.what();
       RCLCPP_INFO(get_logger(), "%s", error.what());
     }
-    {
-      std::lock_guard<std::recursive_mutex> lock(control_mutex_);
-      land_request_pending_ = false;
-    }
-    busy_.store(false);
   }
 
   void release(
     const std_srvs::srv::Trigger::Request &, std_srvs::srv::Trigger::Response & response)
   {
-    reset_setpoint_state("release_service", "release_requested");
+    stop_setpoints();
     response.success = true;
   }
 
   std::string mavros_ns_, local_frame_, fcu_frame_, target_frame_, setpoint_frame_;
   std::string body_frame_, terrain_frame_, terrain_frame_mode_, range_topic_;
   std::map<std::string, std::string> reference_frames_;
-  double state_timeout_sec_, local_position_timeout_sec_, velocity_timeout_sec_;
-  double global_position_timeout_sec_, battery_timeout_sec_, manual_control_timeout_sec_;
-  double transform_timeout_sec_, telemetry_transform_timeout_sec_, offboard_timeout_sec_;
-  double land_timeout_sec_, arming_timeout_sec_, setpoint_rate_;
   rclcpp::Duration state_timeout_{0, 0}, local_position_timeout_{0, 0}, velocity_timeout_{0, 0};
   rclcpp::Duration global_position_timeout_{0, 0}, battery_timeout_{0, 0};
   rclcpp::Duration manual_control_timeout_{0, 0}, transform_timeout_{0, 0};
   rclcpp::Duration telemetry_transform_timeout_{0, 0}, offboard_timeout_{0, 0};
   rclcpp::Duration land_timeout_{0, 0}, arming_timeout_{0, 0};
   float default_speed_;
-  bool auto_release_, land_only_in_offboard_, nav_from_sp_, check_kill_switch_;
-  std::atomic<bool> busy_{false};
+  bool land_only_in_offboard_, nav_from_sp_, check_kill_switch_;
   mutable std::mutex telemetry_mutex_;
-  std::recursive_mutex control_mutex_;
+  std::mutex control_mutex_;
   mavros_msgs::msg::State state_;
-  std::optional<SteadyClock::time_point> state_received_, local_position_received_;
   mavros_msgs::msg::StatusText status_text_;
   mavros_msgs::msg::ManualControl manual_control_;
   PoseStamped local_position_, nav_start_;
@@ -1652,6 +1279,8 @@ private:
   tf2_ros::Buffer tf_buffer_;
   std::shared_ptr<tf2_ros::TransformListener> transform_listener_;
   std::shared_ptr<tf2_ros::TransformBroadcaster> transform_broadcaster_;
+  std::shared_ptr<tf2_ros::StaticTransformBroadcaster> static_broadcaster_;
+  std::mutex static_mutex_;
   TransformStamped body_tf_, target_tf_, setpoint_tf_;
   PointStamped setpoint_position_, setpoint_altitude_;
   Vector3Stamped setpoint_velocity_, setpoint_velocity_local_;
@@ -1663,18 +1292,15 @@ private:
   float setpoint_thrust_{0.0F}, nav_speed_{0.0F};
   double setpoint_lat_{NAN}, setpoint_lon_{NAN};
   float yaw_local_{0.0F};
-  bool yaw_local_valid_{false};
-  std::optional<SteadyClock::time_point> setpoint_stream_started_;
   bool wait_armed_{false};
-  bool land_request_pending_{false};
-  std::optional<std::string> preoffboard_mode_;
   bool nav_from_sp_flag_{false};
   bool target_active_{false};
   std::string active_target_frame_id_;
   int32_t active_target_marker_id_{-1};
   SetpointType setpoint_type_{NONE};
   YawType yaw_type_{YAW_ANGLE};
-  rclcpp::CallbackGroup::SharedPtr service_group_, timer_group_, telemetry_group_, range_group_, tf_group_;
+  rclcpp::CallbackGroup::SharedPtr service_group_, timer_group_, telemetry_group_, range_group_;
+  rclcpp::CallbackGroup::SharedPtr telemetry_service_group_;
   rclcpp::Client<mavros_msgs::srv::CommandBool>::SharedPtr arming_client_;
   rclcpp::Client<mavros_msgs::srv::SetMode>::SharedPtr set_mode_client_;
   rclcpp::Publisher<PoseStamped>::SharedPtr position_pub_, attitude_pub_;

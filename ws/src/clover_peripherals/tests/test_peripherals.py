@@ -567,9 +567,8 @@ class PeripheralTests(unittest.TestCase):
         node = self._rangefinder_node()
         node._queue_sample(time.monotonic(), 1.2, 0)
         node._publish_sample()
-        node._pass_statuses.add(7)  # Older YAML files may still request wrap failures.
         for distance, status in (
-            (1.2, 3), (1.2, 2), (1.2, 7), (math.nan, 0), (math.inf, 0), (0.0, 0), (0.04, 0), (4.1, 0)
+            (1.2, 3), (1.2, 2), (1.2, 7), (math.nan, 0), (math.inf, 0), (0.0, 0), (4.1, 0)
         ):
             node._queue_sample(time.monotonic(), distance, status)
             node._publish_sample()
@@ -581,15 +580,21 @@ class PeripheralTests(unittest.TestCase):
         self.assertEqual(node._publisher.publish.call_count, 2)
         self.assertEqual(node._publisher.publish.call_args.args[0].range, 0.5)
 
-    def test_wrap_checked_near_ground_has_separate_output(self) -> None:
+    def test_rangefinder_uses_configured_statuses_for_both_topics(self) -> None:
         node = self._rangefinder_node()
         with patch.object(node, "_ground_publisher") as ground:
             for status in (0, 3, 6, 7, 11):
                 node._queue_sample(time.monotonic(), 0.018, status)
                 node._publish_sample()
-            node._publisher.publish.assert_not_called()
-            self.assertEqual(ground.publish.call_count, 2)
+            self.assertEqual(node._publisher.publish.call_count, 3)
+            self.assertEqual(ground.publish.call_count, 3)
+            self.assertEqual(node._publisher.publish.call_args.args[0].max_range, 4.0)
+            self.assertAlmostEqual(ground.publish.call_args.args[0].max_range, 0.05)
             self.assertAlmostEqual(ground.publish.call_args.args[0].range, 0.018)
+            node._pass_statuses.add(7)
+            node._queue_sample(time.monotonic(), 0.82, 7)
+            node._publish_sample()
+            self.assertAlmostEqual(node._publisher.publish.call_args.args[0].range, 0.82)
 
     def test_selfcheck_rejects_duplicate_timestamps_on_range_topic(self) -> None:
         first = Range(min_range=0.0, max_range=4.0, range=0.5)

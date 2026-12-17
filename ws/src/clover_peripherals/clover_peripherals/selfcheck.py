@@ -12,8 +12,8 @@ import subprocess
 import time
 
 from clover_msgs.msg import LedState, MarkerArray
-from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
-from mavros_msgs.msg import State, StatusEvent, TimesyncStatus
+from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, TwistStamped
+from mavros_msgs.msg import OpticalFlowRad, State, StatusEvent, StatusText, TimesyncStatus
 from rcl_interfaces.srv import GetParameters
 import rclpy
 from rclpy.node import Node
@@ -25,24 +25,26 @@ from rclpy.qos import (
     ReliabilityPolicy,
     qos_profile_sensor_data,
 )
-from sensor_msgs.msg import BatteryState, Image, Range
+from sensor_msgs.msg import BatteryState, CameraInfo, Image, Imu, Range
+from tf2_ros import Buffer, TransformListener
 
 
 ESTIMATORS = {1: "LPE", 2: "EKF2"}
 ESTIMATOR_PARAMS = {
-    1: {"LPE_FUSION": (86,), "LPE_FLW_QMIN": (10,), "ATT_W_EXT_HDG": (0.5,)},
-    2: {"EKF2_AID_MASK": (26,), "EKF2_HGT_MODE": (2, 3), "EKF2_RNG_AID": (1,)},
+    1: ("LPE_FUSION", "LPE_FLW_QMIN", "LPE_FLW_SCALE", "LPE_VIS_DELAY", "ATT_W_EXT_HDG"),
+    2: ("EKF2_AID_MASK", "EKF2_HGT_MODE", "EKF2_RNG_AID", "EKF2_EV_DELAY", "EKF2_OF_DELAY"),
 }
 EKF2_TUNING_PARAMS = ("EKF2_MIN_RNG", "EKF2_RNG_NOISE", "MPC_THR_HOVER")
 ESTIMATOR_GROUP = "SYS_MC_EST_GROUP"
 RANGE_TOPIC = "/rangefinder/range"
 VISION_POSE_TOPIC = "/mavros/vision_pose/pose"
 VISION_COV_TOPIC = "/mavros/vision_pose/pose_cov"
-VISION_TOPICS = (VISION_POSE_TOPIC, VISION_COV_TOPIC)
+FLOW_TOPIC = "/mavros/px4flow/raw/send"
+SERVICES = {"/navigate", "/get_telemetry", "/land", "/set_position", "/simple_offboard/release"}
 SAMPLE_WINDOW_SEC = 2.0
 POSE_PAIR_MAX_AGE = 0.25
-TIMESYNC_RTT_LIMIT_MS = 10.0  # Matches the MAVROS time plugin's max_rtt_sample.
-MODE_SWITCH_REJECTED = 10503063  # PX4 v1.13.3 commander_modeswitch_not_avail.
+TIMESYNC_RTT_LIMIT_MS = 10.0
+MODE_SWITCH_REJECTED = 10503063  # commander_modeswitch_not_avail
 
 
 def report(ok: bool, name: str, detail: str, warn_only: bool = False) -> None:
@@ -92,7 +94,11 @@ class Selfcheck(Node):
         self.rtt_samples: deque[tuple[float, float]] = deque(maxlen=64)
         self.local_pose: tuple[float, PoseStamped] | None = None
         self.vision_pose: tuple[float, PoseStamped | PoseWithCovarianceStamped] | None = None
-        self.vision_warned = False
+        self.buffer = Buffer()
+        self.listener = TransformListener(self.buffer, self)
+        self.samples = {}
+        self.preflight_errors = set()
+        self.flow_stamps = deque(maxlen=64)
         self.mode_switch_rejected = False
         self.params: dict[str, int | float] = {}
         self.param_client = self.create_client(GetParameters, "/mavros/param/get_parameters")
@@ -116,6 +122,34 @@ class Selfcheck(Node):
         self.create_subscription(Image, "/main_camera/image_raw", self._camera, qos_profile_sensor_data)
         self.create_subscription(LedState, "/led/state", self._led, latched_qos)
         self.create_subscription(MarkerArray, "/aruco_map/map", self._aruco_map, latched_qos)
+        for name, kind, topic in (
+            ("camera_info", CameraInfo, "/main_camera/camera_info"),
+            ("imu", Imu, "/mavros/imu/data"),
+            ("velocity", TwistStamped, "/mavros/local_position/velocity_local"),
+            ("rates", TwistStamped, "/mavros/local_position/velocity_body"),
+            ("board", PoseWithCovarianceStamped, "/aruco_map/pose"),
+            ("markers", MarkerArray, "/aruco_detect/markers"),
+            ("flow", OpticalFlowRad, FLOW_TOPIC),
+        ):
+            self.create_subscription(kind, topic, self._record(name), qos_profile_sensor_data)
+        self.create_subscription(StatusText, "/mavros/statustext/recv", self._text, qos_profile_sensor_data)
+
+    def _record(self, name):
+        def receive(msg):
+            self.samples[name] = (time.monotonic(), msg)
+            self.received.add(name)
+            if name == "flow":
+                stamp = rclpy.time.Time.from_msg(msg.header.stamp).nanoseconds
+                self.flow_stamps.append((time.monotonic(), stamp))
+        return receive
+
+    def _text(self, msg):
+        if msg.severity <= 4 and any(key in msg.text.lower() for key in ("preflight", "prearm", "pre-arm")):
+            self.preflight_errors.add(msg.text)
+
+    def recent(self, name, now):
+        sample = self.samples.get(name)
+        return sample[1] if sample and now - sample[0] <= SAMPLE_WINDOW_SEC else None
 
     def _state(self, message: State) -> None:
         self.received.add("mavros")
@@ -123,7 +157,8 @@ class Selfcheck(Node):
             self.received.discard("pose")
             self.local_pose = None
             self.vision_pose = None
-            self.vision_warned = False
+            self.samples.clear()
+            self.flow_stamps.clear()
             self.rtt_samples.clear()
             self.params.clear()
             if self.param_future is not None:
@@ -178,21 +213,21 @@ class Selfcheck(Node):
 
     def _local_pose(self, message: PoseStamped) -> None:
         self.local_pose = (time.monotonic(), message)
-        if math.isfinite(message.pose.position.z):
+        p, q = message.pose.position, message.pose.orientation
+        if all(map(math.isfinite, (p.x, p.y, p.z, q.w, q.x, q.y, q.z))) and math.hypot(q.w, q.x, q.y, q.z) > 0:
             self.received.add("pose")
         else:
             self.received.discard("pose")
-        self._warn_vision_z()
 
     def _vision_pose(self, message: PoseStamped | PoseWithCovarianceStamped) -> None:
         self.vision_pose = (time.monotonic(), message)
-        self._warn_vision_z()
 
     def vision_enabled(self) -> bool:
-        return any(self.count_publishers(topic) for topic in VISION_TOPICS)
+        # Ignore force-init-only publishers.
+        return any(s.node_name == "vpe_publisher" for s in self.get_subscriptions_info_by_topic("/aruco_map/pose"))
 
-    def vision_z_status(self, now: float) -> tuple[bool, str] | None:
-        if self.local_pose is None or self.vision_pose is None:
+    def vision_status(self, now: float) -> tuple[bool, str] | None:
+        if self.local_pose is None or self.vision_pose is None or not self.recent("board", now):
             return None
         local_at, local = self.local_pose
         vision_at, vision = self.vision_pose
@@ -200,27 +235,72 @@ class Selfcheck(Node):
             return None
         if not local.header.frame_id or local.header.frame_id != vision.header.frame_id:
             return False, f"frame mismatch ({local.header.frame_id!r} vs {vision.header.frame_id!r})"
-        if isinstance(vision, PoseWithCovarianceStamped):
-            vision_z = vision.pose.pose.position.z
-        else:
-            vision_z = vision.pose.position.z
-        local_z = local.pose.position.z
-        if not (math.isfinite(local_z) and math.isfinite(vision_z)):
-            return False, "non-finite Z in local or vision pose"
-        delta = abs(local_z - vision_z)
-        detail = f"local {local_z:+.2f} m, vision {vision_z:+.2f} m, difference {delta:.2f} m"
-        # Ignore sign flips caused by centimetre-scale noise around the origin.
-        if local_z * vision_z < 0 and min(abs(local_z), abs(vision_z)) >= 0.05:
-            return False, f"opposite Z signs ({detail})"
-        if delta > 0.5:
-            return False, f"Z offset exceeds 0.50 m ({detail})"
-        return True, detail
+        v = vision.pose.pose if isinstance(vision, PoseWithCovarianceStamped) else vision.pose
+        p = local.pose
+        delta_xy = math.hypot(v.position.x - p.position.x, v.position.y - p.position.y)
+        delta_z = abs(v.position.z - p.position.z)
 
-    def _warn_vision_z(self) -> None:
-        status = self.vision_z_status(time.monotonic())
-        if status is not None and not status[0] and not self.vision_warned:
-            self.vision_warned = True
-            report(False, "VPE Z", status[1], warn_only=True)
+        def yaw(q):
+            return math.atan2(2 * (q.w*q.z + q.x*q.y), 1 - 2 * (q.y*q.y + q.z*q.z))
+
+        delta_yaw = abs(math.degrees(math.remainder(yaw(v.orientation) - yaw(p.orientation), math.tau)))
+        detail = f"XY {delta_xy:.2f} m, Z {delta_z:.2f} m, yaw {delta_yaw:.1f} deg"
+        return delta_xy <= 0.5 and delta_z <= 0.5 and delta_yaw <= 8, detail
+
+    def report_inputs(self, now, camera):
+        missing = SERVICES.difference(name for name, _ in self.get_service_names_and_types())
+        report(not missing, "Services", ", ".join(sorted(missing)) if missing else "available")
+        ok = not missing
+        for error in sorted(self.preflight_errors):
+            report(False, "PX4", error)
+        for frame in ["base_link", "body"] + (["main_camera_optical"] if camera else []):
+            valid = self.buffer.can_transform("map", frame, rclpy.time.Time())
+            report(valid, "TF", f"map -> {frame}")
+            ok &= valid
+        imu = self.recent("imu", now)
+        valid = imu is not None and imu.orientation_covariance[0] != -1
+        report(valid, "IMU", "attitude available" if valid else "no recent attitude")
+        ok &= valid
+        if self.local_pose:
+            q = self.local_pose[1].pose.orientation
+            tilt = math.degrees(math.acos(max(-1, min(1, 1 - 2 * (q.x*q.x + q.y*q.y)))))
+            report(tilt <= 2, "Level", f"tilt {tilt:.1f} deg", warn_only=True)
+        velocity, rates = self.recent("velocity", now), self.recent("rates", now)
+        if velocity is None or rates is None:
+            report(False, "Velocity", "missing local or body velocity")
+            ok = False
+        else:
+            v, w = velocity.twist.linear, rates.twist.angular
+            valid = all(map(math.isfinite, (v.x, v.y, v.z, w.x, w.y, w.z)))
+            ok &= valid
+            stationary = math.hypot(v.x, v.y) <= 0.1 and max(map(abs, (v.z, w.x, w.y, w.z))) <= 0.1
+            report(valid and stationary, "Velocity", f"{math.hypot(v.x, v.y, v.z):.2f} m/s, "
+                   f"{math.hypot(w.x, w.y, w.z):.2f} rad/s", warn_only=valid)
+        if camera:
+            info = self.recent("camera_info", now)
+            valid = bool(info and info.k[0] > 0 and info.k[4] > 0 and info.p[0] > 0 and
+                         info.p[5] > 0 and (info.width, info.height) == self.camera_size)
+            report(valid, "Calibration", "camera_info matches image" if valid else "missing or invalid camera_info")
+            ok &= valid
+        vision = self.vision_status(now)
+        if self.count_publishers(FLOW_TOPIC) and camera:
+            flow = self.recent("flow", now)
+            stamps = [stamp for t, stamp in self.flow_stamps if now - t <= SAMPLE_WINDOW_SEC]
+            valid = (flow is not None and len(set(stamps)) >= 2 and 0 < flow.integration_time_us <= 100000
+                     and all(map(math.isfinite, (flow.integrated_x, flow.integrated_y,
+                                                  flow.integrated_xgyro, flow.integrated_ygyro))))
+            suppressed = vision is not None
+            detail = (f"dt {flow.integration_time_us} us, quality {flow.quality}" if flow else
+                      "vision stream active" if suppressed else "no recent measurements")
+            report(valid, "Optical flow", detail, warn_only=suppressed)
+            ok &= valid or suppressed
+        markers = self.recent("markers", now)
+        if markers is not None:
+            report(bool(markers.markers), "Detected markers", str(len(markers.markers)), warn_only=True)
+        if self.vision_enabled():
+            report(vision is not None and vision[0], "VPE", vision[1] if vision else
+                   "no recent board, vision and local pose pair", warn_only=True)
+        return ok and not self.preflight_errors
 
     def missing_parameters(self) -> tuple[str, ...]:
         if ESTIMATOR_GROUP not in self.params:
@@ -233,7 +313,6 @@ class Selfcheck(Node):
         return tuple(name for name in names if name not in self.params)
 
     def poll_parameters(self, now: float) -> None:
-        # GetParameters reads the MAVROS cache. A forced ParamPull would add serial traffic.
         if not self.connected:
             return
         if self.param_future is not None and self.param_future.done():
@@ -268,24 +347,37 @@ class Selfcheck(Node):
         self.aruco_markers_count = len(message.markers)
 
 
-def _report_estimator(params: dict[str, int | float]) -> bool:
+def _report_estimator(params: dict[str, int | float], flow: bool, vision: bool) -> bool:
     group = params.get(ESTIMATOR_GROUP)
     estimator = ESTIMATORS.get(group)
     if estimator is None:
-        detail = ("SYS_MC_EST_GROUP missing from the MAVROS parameter cache"
+        detail = ("SYS_MC_EST_GROUP missing"
                   if group is None else f"unsupported SYS_MC_EST_GROUP={group:g}, expected 1 (LPE) or 2 (EKF2)")
         report(False, "Estimator", detail)
         return False
     report(True, "Estimator", f"{estimator} (SYS_MC_EST_GROUP={group:g}, restart required after a PX4 change)")
 
-    expected = {"SENS_FLOW_ROT": (0,), **ESTIMATOR_PARAMS[group]}
-    if group == 2 and params.get("EKF2_HGT_MODE") == 2:
-        expected["EKF2_RNG_AID"] = (0, 1)  # Range is already the primary height source.
-
-    checks = [(name, params.get(name) in values, " or ".join(str(value) for value in values))
-              for name, values in expected.items()]
+    mask = "LPE_FUSION" if group == 1 else "EKF2_AID_MASK"
+    required = 0
+    expected = {}
+    if flow:
+        required |= 1 << 1
+        expected["SENS_FLOW_ROT"] = 0
+        if group == 1:
+            required |= 1 << 6
+            expected["LPE_FLW_SCALE"] = 1
+        else:
+            expected["EKF2_OF_DELAY"] = 0
+    if vision:
+        required |= (1 << 2) if group == 1 else (1 << 3) | (1 << 4)
+        expected["LPE_VIS_DELAY" if group == 1 else "EKF2_EV_DELAY"] = 0
+    bits = int(params.get(mask, 0))
+    checks = [(mask, mask in params and bits & required == required, f"bits {required:#x} enabled")]
+    checks.extend((name, params.get(name) == value, str(value)) for name, value in expected.items())
+    for name in ESTIMATOR_PARAMS[group]:
+        if name != mask and name not in expected:
+            report(name in params, name, str(params.get(name, "unavailable")), warn_only=True)
     if group == 2:
-        # PX4 lists 0.10 m defaults and a 0.01 m minimum for both tunable values.
         for name in ("EKF2_MIN_RNG", "EKF2_RNG_NOISE"):
             value = params.get(name, math.nan)
             checks.append((name, math.isfinite(value) and value >= 0.01 - 1e-8, "at least 0.01 m"))
@@ -354,9 +446,9 @@ def main(args: list[str] | None = None) -> int:
 
     rclpy.init(args=[])
     node = Selfcheck()
-    required = {"mavros", "pose"}
+    required = {"mavros", "pose", "imu", "velocity", "rates"}
     if not parsed.skip_camera:
-        required.add("camera")
+        required.update(("camera", "camera_info"))
     if not parsed.skip_led:
         required.add("led")
     deadline = time.monotonic() + parsed.timeout
@@ -371,7 +463,9 @@ def main(args: list[str] | None = None) -> int:
                 continue
             if not parsed.skip_rangefinder and not node.range_status(now)[0]:
                 continue
-            if node.vision_enabled() and node.vision_z_status(now) is None:
+            if not parsed.skip_camera and node.vision_status(now) is None and (
+                node.vision_enabled() or (node.count_publishers(FLOW_TOPIC) and len(node.flow_stamps) < 2)
+            ):
                 continue
             break
 
@@ -387,7 +481,8 @@ def main(args: list[str] | None = None) -> int:
         pose_ok = ("pose" in node.received and node.local_pose is not None
                    and now - node.local_pose[0] <= SAMPLE_WINDOW_SEC)
         report(pose_ok, "Local pose", "receiving /mavros/local_position/pose" if pose_ok else "no recent finite pose")
-        estimator_ok = _report_estimator(node.params)
+        estimator_ok = _report_estimator(node.params, bool(node.count_publishers(FLOW_TOPIC)), node.vision_enabled())
+        inputs_ok = node.report_inputs(now, not parsed.skip_camera)
         timesync_ok, timesync_detail = node.timesync_status(now)
         report(timesync_ok, "Timesync", timesync_detail)
         if node.battery_voltage is not None:
@@ -401,14 +496,9 @@ def main(args: list[str] | None = None) -> int:
         report(led_ok, "LED", f"active ({node.led_effect})" if led_ok else "no /led/state", warn_only=parsed.skip_led)
         if node.aruco_markers_count is not None:
             report(node.aruco_markers_count > 0, "ArUco map", f"{node.aruco_markers_count} markers loaded", warn_only=True)
-        vision = node.vision_z_status(now)
-        if vision is not None and (vision[0] or not node.vision_warned):
-            report(vision[0], "VPE Z", vision[1], warn_only=True)
-        elif vision is None and node.vision_enabled():
-            report(False, "VPE Z", "no recent pair of local and vision poses", warn_only=True)
         _report_cpu_status()
 
-        preflight_ok = all((fcu_ok, pose_ok, estimator_ok, timesync_ok,
+        preflight_ok = all((fcu_ok, pose_ok, estimator_ok, timesync_ok, inputs_ok,
                             cam_ok or parsed.skip_camera, rng_ok or parsed.skip_rangefinder,
                             led_ok or parsed.skip_led))
         return 0 if preflight_ok else 1
