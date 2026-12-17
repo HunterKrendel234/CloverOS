@@ -44,11 +44,11 @@ chroot "$ROOTFS" /bin/bash -lc '
 # only the graph test with loopback. A private mount hides the host sysfs
 # bind from stage 01 without changing mounts used by later image stages.
 log 'Running check_graph.py --mavros in a loopback-only network namespace.'
-unshare --net --mount --propagation private --fork --kill-child=TERM /bin/bash -ec '
-    ip link set dev lo up
-    mount -t sysfs -o ro,nosuid,nodev,noexec sysfs "$1/sys"
-    exec chroot "$1" /bin/bash -lc "$2"
-' clover-graph "$ROOTFS" '
+unshare --net --mount --propagation private --fork --kill-child=TERM \
+    /bin/bash -es -- "$ROOTFS" <<'GRAPH_HOST'
+ip link set dev lo up
+mount -t sysfs -o ro,nosuid,nodev,noexec sysfs "$1/sys"
+exec chroot "$1" /bin/bash -lc '
     set -eo pipefail
     source /opt/ros/jazzy/setup.bash
     cd /home/clover/clover_ws
@@ -59,6 +59,7 @@ unshare --net --mount --propagation private --fork --kill-child=TERM /bin/bash -
         python3 src/clover_bringup/tests/check_graph.py --mavros
     rm -rf build log
 '
+GRAPH_HOST
 
 log 'Installing Raspberry Pi-only Python dependencies from the repository hardware requirement lists.'
 pip_requirements_host="$REPO_ROOT/system/peripherals-pip.txt"
