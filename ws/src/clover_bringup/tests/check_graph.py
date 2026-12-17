@@ -238,45 +238,55 @@ def check_camera(node):
     info.k = [498., 0., 480., 0., 501., 360., 0., 0., 1.]
     info.p = [498., 0., 486., 0., 0., 501., 330., 0., 0., 0., 1., 0.]
     info.d = [0.1, 0., 0., 0., 0.]
-    start = node.get_clock().now()
+    stamp = node.get_clock().now()
 
-    def send(index, encoding="yuv422_yuy2"):
+    def send(encoding="yuv422_yuy2", hd_frames=None):
         yuyv = encoding == "yuv422_yuy2"
         step = 960 * (2 if yuyv else 3) + 64
         rows = np.zeros((720, step), np.uint8)
         pattern = [82, 90, 82, 240] if yuyv else [255, 0, 0] if encoding == "rgb8" else [0, 0, 255]
         rows[:, :-64].reshape(720, -1, len(pattern))[:] = pattern
         msg = Image(width=960, height=720, encoding=encoding, step=step, data=rows.tobytes())
-        info.header.stamp = (start + Duration(seconds=index * 0.25)).to_msg()
-        msg.header = info.header
-        images.publish(msg)
-        calibration.publish(info)
-        spin_until(node, lambda: fast and infos and fast[-1].header.stamp == msg.header.stamp
-                   and infos[-1].header.stamp == msg.header.stamp, "No matched image and calibration")
+        # Best-effort transport can lose a frame even after discovery. A fresh
+        # stamp on each pair also keeps retries outside the splitter's HD throttle.
+        def publish():
+            nonlocal stamp
+            stamp += Duration(seconds=0.25)
+            info.header.stamp = stamp.to_msg()
+            msg.header = info.header
+            images.publish(msg)
+            calibration.publish(info)
+
+        expected = (fast, infos) if hd_frames is None else (fast, infos, hd_frames)
+        publish()
+        timer = node.create_timer(0.25, publish)
+        try:
+            spin_until(node, lambda: all(frames and frames[-1].header.stamp == msg.header.stamp
+                                         for frames in expected), f"No matched camera outputs for {encoding}")
+        finally:
+            node.destroy_timer(timer)
         assert (fast[-1].width, fast[-1].height, fast[-1].encoding) == (320, 240, "bgr8")
         assert min(fast[-1].data[2::3]) >= 250 and max(fast[-1].data[0::3]) < 5
         np.testing.assert_allclose(infos[-1].k, [166, 0, 160, 0, 167, 120, 0, 0, 1])
         np.testing.assert_allclose(infos[-1].p, [166, 0, 162, 0, 0, 167, 110, 0, 0, 0, 1, 0])
         assert infos[-1].d == info.d
 
-    send(0)
+    send()
     outputs.append(node.create_subscription(Image, hd, raw.append, qos))
     spin_until(node, outputs[-1].get_publisher_count, "No raw HD endpoint")
     spin_for(node, 0.1)
     assert not raw
-    send(1)
-    spin_until(node, lambda: raw, "No raw HD")
-    assert (raw[0].width, raw[0].height, raw[0].encoding) == (960, 720, "bgr8")
-    assert min(raw[0].data[2::3]) >= 250 and max(raw[0].data[0::3]) < 5
+    send(hd_frames=raw)
+    assert (raw[-1].width, raw[-1].height, raw[-1].encoding) == (960, 720, "bgr8")
+    assert min(raw[-1].data[2::3]) >= 250 and max(raw[-1].data[0::3]) < 5
     node.destroy_subscription(outputs.pop())
     outputs.append(node.create_subscription(CompressedImage, hd + "/compressed", jpeg.append, qos))
     spin_until(node, outputs[-1].get_publisher_count, "No compressed HD endpoint")
     spin_for(node, 0.1)
-    send(2)
-    spin_until(node, lambda: jpeg, "No JPEG")
-    assert cv2.imdecode(np.frombuffer(jpeg[0].data, np.uint8), 1).shape == (720, 960, 3)
-    send(3, "rgb8")
-    send(4, "bgr8")
+    send(hd_frames=jpeg)
+    assert cv2.imdecode(np.frombuffer(jpeg[-1].data, np.uint8), 1).shape == (720, 960, 3)
+    send("rgb8")
+    send("bgr8")
     boards = []
     outputs.append(node.create_subscription(PoseWithCovarianceStamped, "/aruco_map/pose", boards.append, qos))
     spin_until(node, outputs[-1].get_publisher_count, "Map pose endpoint missing")
@@ -287,7 +297,7 @@ def check_camera(node):
     msg = Image(width=960, height=720, encoding="bgr8", step=2880,
                 data=cv2.cvtColor(scene, cv2.COLOR_GRAY2BGR).tobytes())
     for i in range(10):
-        info.header.stamp = (start + Duration(seconds=2 + i * 0.1)).to_msg()
+        info.header.stamp = (stamp + Duration(seconds=2 + i * 0.1)).to_msg()
         msg.header = info.header
         images.publish(msg)
         calibration.publish(info)
