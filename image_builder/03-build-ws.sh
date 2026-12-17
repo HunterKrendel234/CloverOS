@@ -14,6 +14,14 @@ esac
 source "$STATE_FILE"
 [[ ${EUID} -eq 0 ]] || { log 'Run this stage as root.' >&2; exit 1; }
 
+# Use host tools even when the target chroot is emulated with QEMU.
+for tool in unshare ip mount; do
+    command -v "$tool" >/dev/null || {
+        log "Missing host tool: $tool (install util-linux, iproute2 and mount)." >&2
+        exit 1
+    }
+done
+
 workspace="$ROOTFS/home/clover/clover_ws"
 mkdir -p "$workspace"
 rsync -a --delete "$REPO_ROOT/ws/" "$workspace/"
@@ -30,8 +38,22 @@ chroot "$ROOTFS" /bin/bash -lc '
     cd /home/clover/clover_ws
     rosdep install --from-paths src --ignore-src --rosdistro jazzy -y
     colcon build --cmake-args -DCMAKE_BUILD_TYPE=Release
-    set +u
+'
+
+# A chroot alone shares the runner network. Keep downloads online and run
+# only the graph test with loopback. A private mount hides the host sysfs
+# bind from stage 01 without changing mounts used by later image stages.
+log 'Running check_graph.py --mavros in a loopback-only network namespace.'
+unshare --net --mount --propagation private --fork --kill-child=TERM /bin/bash -ec '
+    ip link set dev lo up
+    mount -t sysfs -o ro,nosuid,nodev,noexec sysfs "$1/sys"
+    exec chroot "$1" /bin/bash -lc "$2"
+' clover-graph "$ROOTFS" '
+    set -eo pipefail
+    source /opt/ros/jazzy/setup.bash
+    cd /home/clover/clover_ws
     source install/setup.bash
+    unset PYTHONOPTIMIZE
     ROS_DOMAIN_ID=57 RMW_IMPLEMENTATION=rmw_cyclonedds_cpp \
         CYCLONEDDS_URI=file:///home/clover/clover_ws/install/clover_bringup/share/clover_bringup/config/cyclonedds.xml \
         python3 src/clover_bringup/tests/check_graph.py --mavros
