@@ -7,6 +7,7 @@
 #include <string_view>
 
 #include "ev_transition.hpp"
+#include "floor_control.hpp"
 
 namespace clover_core
 {
@@ -93,13 +94,14 @@ public:
 
   void solution(Time now, int64_t stamp, const Px4Solution & sample)
   {
-    if (!transition_.solution(now.ros, stamp, sample) && verifying()) {
+    if (!transition_.solution(now.ros, stamp, sample) && transition_.pending()) {
       invalidate("uncertain estimator status during visual alignment");
     }
     observe(now);
   }
 
-  void odometry(Time now, int64_t stamp, const Px4Odometry & sample, bool confirmed = false)
+  void odometry(Time now, int64_t stamp, const Px4Odometry & sample,
+    bool confirmed = false, bool offboard = false)
   {
     if (!fresh(stamp, now.ros) || !sample.time_usec || !std::isfinite(sample.z) ||
       !std::isfinite(sample.vz) || !std::isfinite(sample.variance) || sample.variance <= 0)
@@ -112,6 +114,24 @@ public:
         sample.time_usec - last_.time_usec > max_age / 1000)
       {
         invalidate("PX4 odometry clock discontinuity", now);
+      } else if (floor_ && !fault_) {
+        const bool changed = sample.reset_counter != last_.reset_counter;
+        const bool streaming = active_ && position_stream_ && offboard;
+        const bool visual = transition_.pending();
+        if (changed && !visual && !floor_->pending() && streaming && confirmed) {
+          transition_.start(now.tick, now.ros, odom_.stamp, stamp, last_, sample, observation());
+        }
+        if ((changed && problem(now, false)) ||
+          (visual && (!streaming || !confirmed || !transition_.advance(last_, sample))) ||
+          !floor_->advance(now.tick, stamp, last_, sample, observation(),
+            streaming, transition_.pending()))
+        {
+          invalidate("unverified floor or odometry discontinuity", now);
+        } else if (changed) {
+          ++revision_;
+          ++start_revision_;
+          since_.reset();
+        }
       } else if (sample.reset_counter != last_.reset_counter) {
         if (!confirmed || !active_ || !position_stream_ || problem(now, false) ||
           !transition_.start(now.tick, now.ros, odom_.stamp, stamp, last_, sample, observation()))
@@ -141,7 +161,8 @@ public:
 
   void echo(Time now, int64_t stamp, const Px4Range & sample)
   {
-    if (!fresh(stamp, now.ros) || !sample.time_boot_ms || !valid_range(sample.range)) {
+    if (!fresh(stamp, now.ros) || !sample.time_boot_ms ||
+      !(valid_range(sample.range) || (near_ && sample.range >= 0 && sample.range < near_limit))) {
       invalidate("invalid PX4 distance", now);
       return;
     }
@@ -158,7 +179,7 @@ public:
 
   void range(Time now, int64_t stamp, double value)
   {
-    if (!fresh(stamp, now.ros) || !valid_range(value)) {
+    if (!fresh(stamp, now.ros) || !(valid_range(value) || (near_ && value > 0 && value < near_limit))) {
       invalidate("invalid primary range", now);
       return;
     }
@@ -184,6 +205,11 @@ public:
       range_noise + speed_limit * seconds(std::abs(odom_.stamp - pose_.stamp)))
     {
       return "FCU odometry and local Z disagree";
+    }
+    if (floor_) {
+      if (auto reason = floor_->check(now.tick, now.ros, odom_.stamp, last_, observation())) return reason;
+    } else if (active_ && (range_m_ < near_limit || echo_m_ < near_limit)) {
+      return "proximity outside floor control";
     }
     if (!on_ground) return nullptr;
     if (!consistent()) return "unstable ground height or vertical uncertainty";
@@ -215,7 +241,29 @@ public:
   }
   bool active() const { return active_; }
   bool faulted() const { return fault_ != nullptr; }
-  bool verifying() const { return transition_.pending(); }
+  bool verifying() const { return transition_.pending() || (floor_ && floor_->pending()); }
+  bool verifying_floor() const { return floor_ && floor_->pending(); }
+  uint64_t floor_confirmations() const { return floor_confirmations_; }
+  void near_takeoff(bool enabled) { near_ = enabled; }
+  bool proximity() const { return near_ && (range_m_ < near_limit || echo_m_ < near_limit); }
+  bool floor_active() const { return floor_.has_value(); }
+  void begin_floor()
+  {
+    if (!active_ && near_ && range_m_ < near_limit) {
+      floor_.emplace(local_z_);
+      begin();
+    }
+  }
+  double floor_origin() const { return floor_->origin(); }
+  double floor_travel() const { return floor_->travel(); }
+  double floor_goal() const { return floor_->goal(); }
+  double floor_error() const { return floor_->error(); }
+  void floor_target(double d) { floor_->target(d); }
+  double floor_velocity(double speed)
+  {
+    if (!active_ || !floor_ || fault_ || verifying() || !position_stream_) return 0.;
+    return floor_->velocity(speed);
+  }
   uint64_t alignments() const { return alignments_; }
   void position_stream(bool enabled) { position_stream_ = enabled; }
   void begin() { active_ = true; }
@@ -224,6 +272,7 @@ public:
     if (verifying()) invalidate("interrupted visual alignment");
     active_ = false;
     position_stream_ = false;
+    floor_.reset();
   }
 
 private:
@@ -277,6 +326,12 @@ private:
 
   bool consistent() const
   {
+    if (proximity()) {
+      return range_m_ < near_limit && FloorControl::ground(last_, observation()) &&
+             last_.variance <= range_noise * range_noise &&
+             (!since_ || (std::abs(range_m_ - anchor_range_) <= .03 &&
+             std::abs(local_z_ - anchor_z_) <= .04 && std::abs(last_.z - anchor_z_) <= .04));
+    }
     // At rest on a flat floor. Allow two centimetre truncations on the
     // MAVLink round trip and the ST long-mode ranging error (20 mm indoors).
     // No measurements, coordinate offsets or flight gains are modified.
@@ -293,7 +348,19 @@ private:
   {
     const auto * reason = problem(now, false);
     if (!reason) reset_.reset();
-    if (verifying()) {
+    if (floor_ && !reason) {
+      const bool pending = floor_->pending();
+      if (!floor_->observe(odom_.stamp, last_, observation(), position_stream_)) {
+        invalidate(floor_->acquired() ? "no range progress under commanded motion" :
+          "floor reference acquisition failed");
+        return;
+      }
+      if (pending && !floor_->pending()) {
+        ++revision_;
+        ++floor_confirmations_;
+      }
+    }
+    if (transition_.pending()) {
       if (reason || !transition_.check(now.tick, now.ros, odom_.stamp, last_, observation())) {
         invalidate(reason ? reason : "uncertain visual alignment");
       } else if (!verifying()) {
@@ -326,6 +393,9 @@ private:
     return {pose_.stamp, primary_.stamp, echo_.stamp, local_z_, range_m_, echo_m_, echo_ms_};
   }
   EvTransition transition_;
+  std::optional<FloorControl> floor_;
+  uint64_t floor_confirmations_{0};
+  bool near_{false};
   uint64_t alignments_{0};
   bool position_stream_{false};
   Stream pose_, odom_, echo_, primary_;

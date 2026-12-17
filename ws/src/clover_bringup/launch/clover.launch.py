@@ -18,6 +18,48 @@ GCS_BRIDGE_URLS = {
     "udp": "udp://0.0.0.0:14550@",
     "tcp": "tcp-l://0.0.0.0:5760",
 }
+PIXRACER_TEST = "pixracer_ekf2_vl53l1x"
+
+
+def _range_settings(config: dict, profile: str):
+    """Resolve the driver, HeightGuard and MAVROS input as one launch decision."""
+    features = config.get("features") or {}
+    driver = dict(config.get("rangefinder") or {})
+    offboard = dict(config.get("simple_offboard") or {})
+    if any("near_takeoff" in section for section in (config, features, driver, offboard)):
+        raise ValueError(f"Configure near_takeoff only in test_profiles.{PIXRACER_TEST}")
+    if profile not in ("production", PIXRACER_TEST):
+        raise ValueError(f"Unknown Clover launch profile: {profile!r}")
+
+    near = False
+    if profile == PIXRACER_TEST:
+        settings = (config.get("test_profiles") or {}).get(PIXRACER_TEST, {})
+        near = settings.get("near_takeoff", False)
+        if type(near) is not bool:
+            raise ValueError("near_takeoff must be a YAML boolean")
+    topic = driver.get("topic", "/rangefinder/range")
+    offboard.setdefault("range_topic", topic)
+    if near:
+        # A partial configuration could feed the estimator and guard different streams.
+        if features.get("rangefinder") is not True or features.get("mavros", True) is not True:
+            raise ValueError("near_takeoff requires both rangefinder and MAVROS")
+        if (not isinstance(topic, str) or not topic.startswith("/") or topic.endswith("/")
+                or topic == "/mavros/distance_sensor/rangefinder"
+                or offboard["range_topic"] != topic):
+            raise ValueError("near_takeoff needs one shared absolute range topic")
+        if (driver.get("frame_id", "rangefinder") != "rangefinder"
+                or driver.get("max_range", 4.0) != 4.0
+                or not 0 <= driver.get("min_range", 0.0) <= 0.05
+                or 0 not in driver.get("pass_statuses", [0, 6, 11])):
+            raise ValueError("Rangefinder settings disagree with the near_takeoff height checks")
+        mavros = config.get("mavros") or {}
+        if offboard.get("mavros", "mavros") != "mavros":
+            raise ValueError("near_takeoff requires the shared MAVROS namespace")
+        if any(str(mavros.get(key, 1)) != "1" for key in ("tgt_system", "tgt_component")):
+            raise ValueError("near_takeoff expects MAVLink system and component 1")
+    driver["near_takeoff"] = offboard["near_takeoff"] = near
+    # Both nodes append /ekf themselves. Terrain TF keeps the primary stream.
+    return driver, offboard, topic + "/ekf" if near else topic
 
 
 def _resolve_gcs_url(config: dict) -> str:
@@ -147,12 +189,16 @@ def _launch_camera(context, *args, **kwargs):
     if led_mode == "inline":
         actions.extend(led_nodes)
 
-    range_topic = (config.get("rangefinder") or {}).get("topic", "/rangefinder/range")
+    driver, offboard, mavros_range = _range_settings(config, LaunchConfiguration("profile").perform(context))
     if features.get("mavros", True):
-        mavros_config = config.get("mavros", {}) or {}
+        mavros_config = dict(config.get("mavros") or {})
+        # A missing USB Pixracer must not silently select the UART in a test.
+        # An explicit FCU URL retains the standard launch precedence.
+        if driver["near_takeoff"] and str(mavros_config.get("fcu_conn", "auto")).strip().lower() == "auto":
+            mavros_config["fcu_conn"] = "usb"
         config_dir = Path(get_package_share_directory("clover_bringup")) / "config"
         mavros_launch = Path(get_package_share_directory("mavros")) / "launch" / "node.launch"
-        config_file = _mavros_config_for_range_topic(config_dir / "mavros_px4.yaml", range_topic, actions)
+        config_file = _mavros_config_for_range_topic(config_dir / "mavros_px4.yaml", mavros_range, actions)
         mavros = IncludeLaunchDescription(
             AnyLaunchDescriptionSource(str(mavros_launch)),
             launch_arguments={
@@ -332,7 +378,7 @@ def _launch_camera(context, *args, **kwargs):
                 executable="vl53l1x_node",
                 name="vl53l1x_node",
                 output="screen",
-                parameters=[config.get("rangefinder", {})],
+                parameters=[driver],
             )
         )
 
@@ -373,8 +419,6 @@ def _launch_camera(context, *args, **kwargs):
     elif not camera_enabled:
         actions.append(LogInfo(msg=f"Camera pipeline disabled by {config_path}"))
 
-    offboard = dict(config.get("simple_offboard") or {})
-    offboard.setdefault("range_topic", range_topic)
     actions.append(
         Node(
             package="clover_core",
@@ -396,6 +440,7 @@ def generate_launch_description():
             SetEnvironmentVariable(name="RMW_IMPLEMENTATION", value="rmw_cyclonedds_cpp"),
             SetEnvironmentVariable(name="CYCLONEDDS_URI", value=cyclone_config),
             DeclareLaunchArgument("led_mode", default_value="inline", choices=["inline", "external", "only"]),
+            DeclareLaunchArgument("profile", default_value="production", choices=["production", PIXRACER_TEST]),
             DeclareLaunchArgument(
                 "config_file",
                 default_value=default_config,

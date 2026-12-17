@@ -168,7 +168,7 @@ std::optional<Px4Solution> decode_px4_solution(
 // Reception confirms a stream from the FCU. EKF2 fusion is not encoded here.
 template<class Msg>
 std::optional<Px4Range> decode_px4_range(
-  const Msg & msg, uint8_t sysid = 1, uint8_t compid = 1)
+  const Msg & msg, uint8_t sysid = 1, uint8_t compid = 1, bool allow_proximity = false)
 {
   using px4_wire::field;
   // MAVLink 2 can truncate trailing zero bytes, including zero covariance.
@@ -182,8 +182,11 @@ std::optional<Px4Range> decode_px4_range(
   const auto min_cm = field<uint16_t>(msg, 4), max_cm = field<uint16_t>(msg, 6);
   const auto cm = field<uint16_t>(msg, 8);
   const auto quality = msg.len == 39 ? field<uint8_t>(msg, 38) : 0;
-  if (!stamp || min_cm >= max_cm || cm < min_cm || cm > max_cm ||
-    cm < 5 || cm > 400 || quality == 1 || quality > 100)
+  // On the experimental channel require the actual two-hop representation
+  // of 0.05f and 4.0f. A short echo (even zero) confirms delivery only.
+  if (!stamp || min_cm >= max_cm || cm > max_cm || cm > 400 ||
+    (allow_proximity ? (min_cm != 4 || max_cm != 400) : (cm < min_cm || cm < 5)) ||
+    quality == 1 || quality > 100)
   {
     return std::nullopt;
   }

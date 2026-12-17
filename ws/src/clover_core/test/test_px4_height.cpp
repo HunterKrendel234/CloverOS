@@ -281,6 +281,34 @@ TEST(Px4Height, RequiresCorrectRouterEnvelopeAndPayloadLength)
   EXPECT_FALSE(decode_px4_solution(solution(), 0, 0));
 }
 
+TEST(Px4Height, ProximityEchoRequiresOptInAndBothProfileLimits)
+{
+  auto packet = range();
+  packet.put<uint16_t>(4, 4);
+  packet.put<uint16_t>(6, 400);
+  for (const auto cm : {0, 1, 3, 4, 5, 400, 401}) {
+    packet.put<uint16_t>(8, cm);
+    EXPECT_EQ(decode_px4_range(packet).has_value(), cm >= 5 && cm <= 400);
+    auto sample = decode_px4_range(packet, 1, 1, true);
+    EXPECT_EQ(sample.has_value(), cm <= 400);
+    if (sample) EXPECT_DOUBLE_EQ(sample->range, cm / 100.);
+  }
+  packet.put<uint16_t>(8, 0);
+  for (const auto lower : {0, 4, 5}) {
+    for (const auto upper : {399, 400, 401}) {
+      packet.put<uint16_t>(4, lower);
+      packet.put<uint16_t>(6, upper);
+      EXPECT_EQ(decode_px4_range(packet, 1, 1, true).has_value(), lower == 4 && upper == 400);
+    }
+  }
+  packet.put<uint16_t>(4, 4);
+  packet.put<uint16_t>(6, 400);
+  packet.len = 39;
+  packet.payload64.resize(5);
+  packet.put<uint8_t>(38, 1);
+  EXPECT_FALSE(decode_px4_range(packet, 1, 1, true));
+}
+
 TEST(Px4Height, AcceptsOnlyDownwardLaserFromInstanceZero)
 {
   auto packet = range();

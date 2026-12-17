@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import ctypes as ct
+import json
 import math
 import time
+from copy import copy
 from threading import Event, Lock, Thread
 from typing import Any
 
@@ -15,6 +17,7 @@ from rclpy.impl.implementation_singleton import rclpy_implementation
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Range
+from std_msgs.msg import String
 
 
 class _RangingMeasurement(ct.Structure):
@@ -125,10 +128,24 @@ class VL53L1XNode(Node):
         self._stop = Event()
         self._sample_lock = Lock()
         self._pending_sample = None
+        self._not_ready_polls = 0
+        self._last_low: float | None = None
         self._worker: Thread | None = None
         self._publisher = self.create_publisher(Range, topic, qos_profile_sensor_data)
         self._ground_publisher = self.create_publisher(Range, topic.rstrip("/") + "/ground", qos_profile_sensor_data)
+        self._ekf_publisher = None
+        if self.declare_parameter("near_takeoff", False).value:
+            self._ekf_publisher = self.create_publisher(
+                Range, topic.rstrip("/") + "/ekf", qos_profile_sensor_data)
         self._sample_ready = self.create_guard_condition(self._publish_sample)
+        self._diagnostics = None
+        if self.declare_parameter("publish_diagnostics", False).value:
+            self._diagnostics = self.create_publisher(
+                String, topic.rstrip("/") + "/diagnostics", qos_profile_sensor_data)
+            self._sequence = 0
+            # A rejected reading must never evict a pending Range.
+            self._rejected = None
+            self._rejected_ready = self.create_guard_condition(self._publish_rejected)
 
         if not hardware_enabled:
             self.get_logger().warning("VL53L1X hardware is disabled")
@@ -190,17 +207,27 @@ class VL53L1XNode(Node):
             self.get_logger().warning(message)
             self._last_error_log = now
 
-    def _read_measurement(self, api: _STApi | None) -> tuple[float, int] | None:
+    def _read_measurement(self, api: _STApi | None) -> tuple[float, int, _RangingMeasurement | int] | None:
         sensor = self._sensor
         if api is not None:
+            polled_at = time.monotonic()
             sample = api.read(sensor._dev)
             if sample is None:
+                self._last_low = polled_at
+                self._not_ready_polls += 1
                 return None
-            return sample.distance_mm / 1000.0, sample.range_status
+            # Timed autonomous ranging can report the same StreamCount on
+            # every measurement. Record the observed low-to-high ready edge
+            # instead. Consume it even for failed status or slow results.
+            sample.not_ready_polls = self._not_ready_polls
+            sample.last_low = self._last_low
+            self._last_low = None
+            self._not_ready_polls = 0
+            return sample.distance_mm / 1000.0, sample.range_status, sample
         distance = sensor.get_distance()
         if hasattr(sensor, "get_status") and sensor.get_status() != 0:
             raise OSError("VL53L1X measurement API failed")
-        return distance / 1000.0, sensor.get_range_status()
+        return distance / 1000.0, sensor.get_range_status(), distance
 
     def _read_loop(self, factory: Any, api: _STApi | None) -> None:
         last_ready = time.monotonic()
@@ -224,6 +251,7 @@ class VL53L1XNode(Node):
                     self._stop.wait(1.0)
                     continue
                 if sample is not None:
+                    # A stuck-high line must not cause periodic automatic reopening.
                     last_ready = sampled_at
                     # A blocked I²C read can return an old result. Do not give it a
                     # fresh ROS stamp on either the flight or the ground channel.
@@ -236,20 +264,51 @@ class VL53L1XNode(Node):
         finally:
             self._close_sensor()
 
-    def _queue_sample(self, sampled_at: float, distance: float, range_status: int) -> None:
+    def _queue_sample(self, sampled_at: float, distance: float, range_status: int,
+                      raw: _RangingMeasurement | int | None = None) -> None:
         # Only wrap-checked valid or explicitly near-clipped results confirm ground.
         on_ground = range_status in {0, 3} and 0.0 < distance < min(self._min_valid_range, 0.05)
         flight_valid = (range_status != 7 and range_status in self._pass_statuses and
                         self._min_valid_range <= distance <= self._max_range)
-        if not (flight_valid or on_ground):
+        # Keep acknowledging hardware interrupts so polling can recover.
+        # If the ready pin was continuously asserted (or its low state was
+        # missed), we cannot prove this is a new sample. Never re-stamp it.
+        last_low = getattr(raw, "last_low", None)
+        if isinstance(raw, _RangingMeasurement):
+            # Bound total age from the last poll known to precede completion.
+            # This also covers a stalled worker between two short I2C calls.
+            if last_low is None or not 0 <= sampled_at - last_low <= self._measurement_period_ms / 1000.0 + 0.01:
+                on_ground = flight_valid = False
+            else:
+                sampled_at = last_low
+        trace = raw is not None and self._diagnostics is not None
+        if not (flight_valid or on_ground or trace):
             return
         with self._sample_lock:
             if self._stop.is_set() or not rclpy.ok():
                 return
             stamp = self.get_clock().now().to_msg()
-            self._pending_sample = (sampled_at, distance, stamp, on_ground)
+            detail = None
+            if trace:
+                self._sequence += 1
+                detail = (self._sequence, raw, range_status)
+            if flight_valid or on_ground:
+                # The optional EKF input also carries raw, out-of-range observations.
+                # Require a fresh ST cycle above the configured signal threshold.
+                # A clipped observation (status 3) remains local to /ground.
+                send_ekf = (
+                    self._ekf_publisher is not None and isinstance(raw, _RangingMeasurement)
+                    and raw.signal_mcps > 0 and raw.signal_mcps >= int(self._min_signal * 65536)
+                    and range_status in self._pass_statuses
+                    and (range_status == 0 if on_ground else range_status in (0, 6, 11))
+                )
+                self._pending_sample = (sampled_at, distance, stamp, on_ground, detail, send_ekf)
+                ready = self._sample_ready
+            else:
+                self._rejected = (sampled_at, stamp, detail)
+                ready = self._rejected_ready
             try:
-                self._sample_ready.trigger()
+                ready.trigger()
             except rclpy_implementation.RCLError:
                 if rclpy.ok():
                     raise
@@ -259,7 +318,7 @@ class VL53L1XNode(Node):
             sample, self._pending_sample = self._pending_sample, None
         if sample is None or not rclpy.ok():
             return
-        sampled_at, distance, stamp, on_ground = sample
+        sampled_at, distance, stamp, on_ground, detail, send_ekf = sample
         max_age = self._measurement_period_ms / 1000.0 + 0.01  # One polling interval.
         if time.monotonic() - sampled_at > max_age:
             return
@@ -273,14 +332,73 @@ class VL53L1XNode(Node):
         message.range = distance
         try:
             (self._ground_publisher if on_ground else self._publisher).publish(message)
+            if send_ekf and self._ekf_publisher is not None:
+                # Keep the original value and timestamp, even below the declared
+                # minimum. Neither the primary nor /ground changes its limits.
+                observation = copy(message)
+                observation.min_range = self._min_valid_range
+                observation.max_range = self._max_range
+                if time.monotonic() - sampled_at <= max_age:
+                    self._ekf_publisher.publish(observation)
         except rclpy_implementation.RCLError:
             if rclpy.ok():
                 raise
+        else:
+            if detail is not None:
+                self._report(stamp, detail, "ground" if on_ground else "primary")
+
+    def _publish_rejected(self) -> None:
+        with self._sample_lock:
+            rejected, self._rejected = self._rejected, None
+        if rejected is not None and rclpy.ok():
+            sampled_at, stamp, detail = rejected
+            if time.monotonic() - sampled_at <= self._measurement_period_ms / 1000.0 + 0.01:
+                self._report(stamp, detail, "suppressed")
+
+    def _report(self, stamp: Any, detail: tuple, channel: str) -> None:
+        # Executor only, after any Range publication. Never poll the device here.
+        sequence, raw, status = detail
+        native = isinstance(raw, _RangingMeasurement)
+        polls = getattr(raw, "not_ready_polls", None)
+        last_low = getattr(raw, "last_low", None)
+        reason = "accepted"
+        if channel == "ground":
+            reason = "near_clipped" if status == 3 else "near"
+        elif channel == "suppressed":
+            if polls == 0:
+                reason = "unconfirmed_ready_edge"
+            elif native and last_low is not None and time.monotonic() - last_low > self._measurement_period_ms / 1000.0 + 0.01:
+                reason = "stale_ready_edge"
+            elif status == 7:
+                reason = "wrap_failure"
+            elif status not in self._pass_statuses:
+                reason = "signal_failure" if status == 2 else "excluded_status"
+            else:
+                reason = "outside_limits"
+        record = dict(
+            stamp_ns=stamp.sec * 10**9 + stamp.nanosec, sequence=sequence,
+            source="st" if native else "wrapper", channel=channel, reason=reason,
+            range_status=status, distance_mm=raw.distance_mm if native else raw,
+            stream_count=raw.stream_count if native else None,
+            not_ready_polls=polls, ready_edge=bool(polls) if polls is not None else None,
+            low_age_ms=(time.monotonic() - last_low) * 1000 if last_low is not None else None,
+            quality=raw.quality if native else None,
+            signal_mcps=raw.signal_mcps / 65536 if native else None,
+            low_signal=raw.signal_mcps < int(self._min_signal * 65536) if native else None,
+            ambient_mcps=raw.ambient_mcps / 65536 if native else None,
+            sigma_mm=raw.sigma_mm / 65536 if native else None,
+        )
+        try:
+            self._diagnostics.publish(String(data=json.dumps(record, allow_nan=False)))
+        except (rclpy_implementation.RCLError, TypeError, ValueError) as exc:
+            self._log_error(f"VL53L1X diagnostic publication failed: {exc}")
 
     def _close_sensor(self) -> None:
         sensor, self._sensor = self._sensor, None
         if sensor is None:
             return
+        self._not_ready_polls = 0
+        self._last_low = None
         try:
             sensor.stop_ranging()
         except Exception:

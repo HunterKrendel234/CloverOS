@@ -42,7 +42,96 @@ class LaunchTests(unittest.TestCase):
             "launch_ros.descriptions": SimpleNamespace(ComposableNode=capture),
         }
         with patch.dict(sys.modules, modules):
-            self.launch = runpy.run_path(str(BRINGUP / "launch/clover.launch.py"))["_launch_camera"]
+            normal = runpy.run_path(str(BRINGUP / "launch/clover.launch.py"))
+            self.launch = normal["_launch_camera"]
+            self.defaults = {a.args[0]: a.default_value
+                             for a in normal["generate_launch_description"]().args[0]
+                             if hasattr(a, "default_value")}
+            entry = runpy.run_path(str(BRINGUP / "launch/pixracer_test.launch.py"))
+            include, = entry["generate_launch_description"]().args[0]
+            self.assertEqual(Path(include.args[0].args[0]), BRINGUP / "launch/clover.launch.py")
+            self.test_args = dict(include.launch_arguments)
+            self.test_profile = self.test_args["profile"]
+
+    def profile_actions(self, profile=None, config=None):
+        context = dict(self.defaults)
+        if profile:
+            context.update(self.test_args, profile=profile)
+        if config is not None:
+            temp = TemporaryDirectory()
+            self.addCleanup(temp.cleanup)
+            path = Path(temp.name) / "config.yaml"
+            path.write_text(yaml.safe_dump(config), encoding="utf-8")
+            context["config_file"] = str(path)
+        actions = self.launch(context)
+        nodes = {a.name: a.parameters[0] for a in actions
+                 if getattr(a, "name", "") in ("simple_offboard", "vl53l1x_node")}
+        mavros, = [dict(a.launch_arguments) for a in actions if hasattr(a, "launch_arguments")]
+        path = Path(mavros["config_yaml"])
+        if path != BRINGUP / "config/mavros_px4.yaml":
+            self.addCleanup(path.unlink, missing_ok=True)
+        params = yaml.safe_load(path.read_text(encoding="utf-8"))
+        links = yaml.safe_load(params["/**/distance_sensor"]["ros__parameters"]["config"])
+        plugins = yaml.safe_load(Path(mavros["pluginlists_yaml"]).read_text(encoding="utf-8"))
+        self.assertTrue({"distance_sensor", "setpoint_raw"}.issubset(
+            plugins["/**"]["ros__parameters"]["plugin_allowlist"]))
+        return nodes["vl53l1x_node"], nodes["simple_offboard"], links
+
+    def check_route(self, plan, enabled, topic="/rangefinder/range"):
+        driver, offboard, links = plan
+        self.assertIs(driver["near_takeoff"], enabled)
+        self.assertIs(offboard["near_takeoff"], enabled)
+        self.assertEqual(driver["topic"], topic)
+        self.assertEqual(offboard["range_topic"], topic)
+        self.assertEqual(offboard["terrain_frame_mode"], "range")
+        inbound = topic + "/ekf" if enabled else topic
+        self.assertEqual([k for k, v in links.items() if v.get("subscriber")], [inbound])
+        self.assertEqual(links[inbound], dict(subscriber=True, id=1, orientation="PITCH_270", covariance=1))
+        self.assertEqual(links["/mavros/distance_sensor/rangefinder"]["id"], 0)
+
+    def test_installed_profile_defaults_and_single_switch(self):
+        self.assertEqual(self.defaults["profile"], "production")
+        self.assertEqual(self.test_profile, "pixracer_ekf2_vl53l1x")
+        self.check_route(self.profile_actions(), False)
+        self.check_route(self.profile_actions(self.test_profile), True)
+        config = yaml.safe_load(Path(self.defaults["config_file"]).read_text(encoding="utf-8"))
+        config["rangefinder"]["topic"] = "/custom/range"
+        self.check_route(self.profile_actions(self.test_profile, config), True, "/custom/range")
+        config["test_profiles"][self.test_profile]["near_takeoff"] = False
+        self.check_route(self.profile_actions(self.test_profile, config), False, "/custom/range")
+        del config["test_profiles"]
+        self.check_route(self.profile_actions(self.test_profile, config), False, "/custom/range")
+
+    def test_pixracer_preserves_led_service_and_has_no_automatic_uart_fallback(self):
+        context = dict(self.defaults, **self.test_args)
+        self.assertEqual(context["led_mode"], "external")
+        with patch.object(Path, "exists", return_value=False):
+            actions = self.launch(context)
+        self.assertFalse(any(getattr(a, "name", "") == "led_node" for a in actions))
+        mavros, = [dict(a.launch_arguments) for a in actions if hasattr(a, "launch_arguments")]
+        path = Path(mavros["config_yaml"])
+        self.assertNotEqual(path, BRINGUP / "config/mavros_px4.yaml")
+        self.addCleanup(path.unlink, missing_ok=True)
+        self.assertEqual(mavros["fcu_url"], "serial:///dev/ttyACM0:921600")
+
+    def test_inconsistent_near_takeoff_configuration_fails_before_launch(self):
+        for section, key, value in (
+            ("simple_offboard", "near_takeoff", True), ("rangefinder", "near_takeoff", False),
+            ("features", "rangefinder", False), ("features", "mavros", False),
+            ("simple_offboard", "range_topic", "/wrong"), ("rangefinder", "frame_id", "wrong"),
+            ("rangefinder", "max_range", 3.), ("rangefinder", "min_range", .1),
+            ("rangefinder", "pass_statuses", [3]), ("rangefinder", "topic", "/bad/"),
+            ("mavros", "tgt_system", "2"), ("mavros", "tgt_component", "2"),
+            ("simple_offboard", "mavros", "other"),
+        ):
+            config = yaml.safe_load(Path(self.defaults["config_file"]).read_text(encoding="utf-8"))
+            config[section][key] = value
+            with self.subTest(section=section, key=key), self.assertRaises(ValueError):
+                self.profile_actions(self.test_profile, config)
+        config = yaml.safe_load(Path(self.defaults["config_file"]).read_text(encoding="utf-8"))
+        config["test_profiles"][self.test_profile]["near_takeoff"] = "false"
+        with self.assertRaisesRegex(ValueError, "boolean"):
+            self.profile_actions(self.test_profile, config)
 
     def flight_actions(self, settings, range_topic="/rangefinder/range", offboard=None):
         with TemporaryDirectory() as directory:
@@ -53,7 +142,7 @@ class LaunchTests(unittest.TestCase):
                 "rangefinder": {"topic": range_topic},
                 "simple_offboard": offboard or {},
             }), encoding="utf-8")
-            return self.launch({"config_file": str(config), "led_mode": "inline"})
+            return self.launch({"config_file": str(config), "led_mode": "inline", "profile": "production"})
 
     def mavros_arguments(self, settings):
         return self.flight_actions(settings)[0]
@@ -65,7 +154,7 @@ class LaunchTests(unittest.TestCase):
 
             def components():
                 path.write_text(yaml.safe_dump(config), encoding="utf-8")
-                actions = self.launch({"config_file": str(path), "led_mode": "external"})
+                actions = self.launch({"config_file": str(path), "led_mode": "external", "profile": "production"})
                 container, = [a for a in actions if hasattr(a, "composable_node_descriptions")]
                 nodes = container.composable_node_descriptions
                 self.assertEqual(sum(n.plugin == "camera::CameraNode" for n in nodes), 1)
