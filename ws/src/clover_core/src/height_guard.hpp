@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <optional>
+#include <string_view>
 
 #include "ev_transition.hpp"
 
@@ -57,18 +58,29 @@ public:
     clear();
   }
 
+  // Keep the first cause while cleared streams repopulate. The diagnostic
+  // has no role in admission, the active-flight latch or the ground window.
+  void invalidate(const char * reason, Time now)
+  {
+    // Repeated samples refresh their age without letting a later symptom take over.
+    const bool preserve = recent(now) && std::string_view(reset_->reason) != reason;
+    const auto previous = preserve ? reset_ : std::nullopt;
+    invalidate(reason);
+    if (!active_ && !fault_) reset_ = previous.value_or(Reset{now, reason});
+  }
+
   void local(Time now, int64_t stamp, double z)
   {
     if (!std::isfinite(z) || !fresh(stamp, now.ros)) {
-      invalidate("invalid local pose");
+      invalidate("invalid local pose", now);
       return;
     }
     if (pose_.stamp && (stamp <= pose_.stamp ||
       std::abs(z - local_z_) > range_noise + speed_limit * seconds(stamp - pose_.stamp)))
     {
-      invalidate("local Z or pose time discontinuity");
+      invalidate("local Z or pose time discontinuity", now);
     }
-    pose_.update(now, stamp, *this);
+    pose_.update(now, stamp, *this, "local pose gap or replay");
     local_z_ = z;
     observe(now);
   }
@@ -92,19 +104,19 @@ public:
     if (!fresh(stamp, now.ros) || !sample.time_usec || !std::isfinite(sample.z) ||
       !std::isfinite(sample.vz) || !std::isfinite(sample.variance) || sample.variance <= 0)
     {
-      invalidate("invalid PX4 odometry");
+      invalidate("invalid PX4 odometry", now);
       return;
     }
     if (odom_.stamp) {
       if (sample.time_usec <= last_.time_usec ||
         sample.time_usec - last_.time_usec > max_age / 1000)
       {
-        invalidate("PX4 odometry clock discontinuity");
+        invalidate("PX4 odometry clock discontinuity", now);
       } else if (sample.reset_counter != last_.reset_counter) {
         if (!confirmed || !active_ || !position_stream_ || problem(now, false) ||
           !transition_.start(now.tick, now.ros, odom_.stamp, stamp, last_, sample, observation()))
         {
-          invalidate("PX4 odometry reset counter changed");
+          invalidate("PX4 odometry reset counter changed", now);
         } else {
           // Invalidate commands that resolved TF before this discontinuity,
           // even if the trial completes before the command commits.
@@ -118,11 +130,11 @@ public:
         const double dt = (sample.time_usec - last_.time_usec) * 1e-6;
         const double residual = sample.z - last_.z - (sample.vz + last_.vz) * 0.5 * dt;
         if (std::abs(residual) > range_noise) {
-          invalidate("PX4 Z inconsistent with vertical velocity");
+          invalidate("PX4 Z inconsistent with vertical velocity", now);
         }
       }
     }
-    odom_.update(now, stamp, *this);
+    odom_.update(now, stamp, *this, "PX4 ODOMETRY gap or replay");
     last_ = sample;
     observe(now);
   }
@@ -130,15 +142,15 @@ public:
   void echo(Time now, int64_t stamp, const Px4Range & sample)
   {
     if (!fresh(stamp, now.ros) || !sample.time_boot_ms || !valid_range(sample.range)) {
-      invalidate("invalid PX4 distance");
+      invalidate("invalid PX4 distance", now);
       return;
     }
     if (echo_.stamp && (sample.time_boot_ms <= echo_ms_ ||
       sample.time_boot_ms - echo_ms_ > max_age / 1000000))
     {
-      invalidate("PX4 distance clock discontinuity");
+      invalidate("PX4 distance clock discontinuity", now);
     }
-    echo_.update(now, stamp, *this);
+    echo_.update(now, stamp, *this, "PX4 DISTANCE_SENSOR gap or replay");
     echo_ms_ = sample.time_boot_ms;
     echo_m_ = sample.range;
     observe(now);
@@ -147,10 +159,10 @@ public:
   void range(Time now, int64_t stamp, double value)
   {
     if (!fresh(stamp, now.ros) || !valid_range(value)) {
-      invalidate("invalid primary range");
+      invalidate("invalid primary range", now);
       return;
     }
-    primary_.update(now, stamp, *this);
+    primary_.update(now, stamp, *this, "primary range gap or replay");
     range_m_ = value;
     observe(now);
   }
@@ -185,6 +197,13 @@ public:
     return nullptr;
   }
 
+  const char * diagnostic(Time now, bool on_ground) const
+  {
+    const auto * reason = problem(now, on_ground);
+    if (reason && on_ground && !active_ && !fault_ && recent(now)) return reset_->reason;
+    return reason;
+  }
+
   uint64_t revision() const { return revision_; }
   // An unstable ground window cancels scheduled starts. During flight it
   // must not cancel an in-progress service waiting for an ordinary TF.
@@ -208,6 +227,18 @@ public:
   }
 
 private:
+  struct Reset
+  {
+    Time time;
+    const char * reason;
+  };
+
+  bool recent(Time now) const
+  {
+    return reset_ && fresh(reset_->time.ros, now.ros) && reset_->time.tick <= now.tick &&
+           now.tick - reset_->time.tick <= std::chrono::nanoseconds(max_age);
+  }
+
   struct Stream
   {
     Clock::time_point received{};
@@ -219,12 +250,12 @@ private:
              now.tick - received <= std::chrono::nanoseconds(max_age);
     }
 
-    void update(Time now, int64_t next, HeightGuard & guard)
+    void update(Time now, int64_t next, HeightGuard & guard, const char * reason)
     {
       if (stamp && (next <= stamp || next - stamp > max_age ||
         now.tick < received || now.tick - received > std::chrono::nanoseconds(max_age)))
       {
-        guard.invalidate("height stream gap or replay");
+        guard.invalidate(guard.active() ? "height stream gap or replay" : reason, now);
       }
       received = now.tick;
       stamp = next;
@@ -236,6 +267,7 @@ private:
 
   void clear()
   {
+    reset_.reset();
     transition_ = {};
     ++revision_;
     ++start_revision_;
@@ -260,6 +292,7 @@ private:
   void observe(Time now)
   {
     const auto * reason = problem(now, false);
+    if (!reason) reset_.reset();
     if (verifying()) {
       if (reason || !transition_.check(now.tick, now.ros, odom_.stamp, last_, observation())) {
         invalidate(reason ? reason : "uncertain visual alignment");
@@ -296,6 +329,7 @@ private:
   uint64_t alignments_{0};
   bool position_stream_{false};
   Stream pose_, odom_, echo_, primary_;
+  std::optional<Reset> reset_;
   std::optional<Time> since_;
   Px4Odometry last_{};
   uint64_t revision_{0}, start_revision_{0}, start_us_{0};

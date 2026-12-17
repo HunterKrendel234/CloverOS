@@ -40,6 +40,77 @@ G ready()
   return g;
 }
 
+TEST(HeightGuard, GroundReportsFirstResetWithoutShorteningRecovery)
+{
+  auto g = ready();
+  const auto t = time_at(2010);
+  g.odometry(t, t.ros, odom(2010, .08, 0, 0, 0));
+  g.local(time_at(2020), 0, .08);
+  EXPECT_STREQ(g.problem(t, true), "missing or stale primary range");
+  EXPECT_STREQ(g.diagnostic(time_at(2030), true), "invalid PX4 odometry");
+  EXPECT_STREQ(g.diagnostic(time_at(2361), true), "missing or stale primary range");
+  EXPECT_STREQ(g.diagnostic({time_at(2361).tick, t.ros}, true),
+    "missing or stale primary range");
+  for (int i = 2400; i < 4400; i += 100) {
+    sample(g, i);
+    EXPECT_STREQ(g.diagnostic(time_at(i), true), "waiting for continuous ground height");
+  }
+  sample(g, 4400);
+  EXPECT_EQ(g.diagnostic(time_at(4400), true), nullptr);
+}
+
+TEST(HeightGuard, RepeatedGroundOnlySamplesRefreshTheCause)
+{
+  G g;
+  for (int i = 0; i <= 500; i += 100) {
+    g.invalidate("near-only rangefinder sample", time_at(i));
+    EXPECT_STREQ(g.diagnostic(time_at(i + 90), true), "near-only rangefinder sample");
+  }
+  EXPECT_STREQ(g.diagnostic(time_at(851), true), "missing or stale primary range");
+}
+
+TEST(HeightGuard, GroundIdentifiesEachInterruptedStream)
+{
+  const auto t = time_at(2351);
+  auto pose = ready();
+  pose.local(t, t.ros, .08);
+  EXPECT_STREQ(pose.diagnostic(t, true), "local pose gap or replay");
+
+  auto range = ready();
+  range.range(t, t.ros, .08);
+  EXPECT_STREQ(range.diagnostic(t, true), "primary range gap or replay");
+
+  // Isolate local delivery gaps while the independent FCU clocks advance normally.
+  auto echo = ready();
+  echo.echo(t, t.ros, {12100, .08});
+  EXPECT_STREQ(echo.diagnostic(t, true), "PX4 DISTANCE_SENSOR gap or replay");
+
+  auto odometry = ready();
+  odometry.odometry(t, t.ros, odom(2100));
+  EXPECT_STREQ(odometry.diagnostic(t, true), "PX4 ODOMETRY gap or replay");
+}
+
+TEST(HeightGuard, LocalResetEnuPairBeforeAndDuringCommand)
+{
+  for (bool active : {false, true}) {
+    G g;
+    const auto t = time_at(100);
+    g.range(t, t.ros, .09);
+    g.local(t, t.ros, 2.5);
+    if (active) g.begin();
+    const auto after = time_at(200);
+    g.local(after, after.ros, .1);
+    EXPECT_STREQ(g.diagnostic(after, !active), "local Z or pose time discontinuity");
+    EXPECT_EQ(g.faulted(), active);
+    sample(g, 220);
+    if (active) {
+      EXPECT_STREQ(g.diagnostic(time_at(220), false), "local Z or pose time discontinuity");
+    } else {
+      EXPECT_STREQ(g.diagnostic(time_at(220), true), "waiting for continuous ground height");
+    }
+  }
+}
+
 TEST(HeightGuard, GroundNeedsContinuousEvidenceOnAllClocks)
 {
   G g;

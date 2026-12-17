@@ -617,9 +617,12 @@ class ServiceProxy:
     def wait_for_service(self, timeout: float | Duration | None = None) -> None:
         _wait_for_service(self.resolved_name, self._client.service_is_ready, timeout)
 
-    def _call_future(self, request: Any, timeout: float = 15.0) -> Any:
+    def _call_future(self, request: Any, timeout: float = 15.0, *, deadline: float | None = None) -> Any:
         client = self._client
-        deadline = _pytime.monotonic() + timeout
+        if deadline is None:
+            deadline = _pytime.monotonic() + timeout
+        if _pytime.monotonic() >= deadline:
+            raise ServiceException(f"service [{self.resolved_name}] call timed out before submission")
         discovery_deadline = min(deadline, _pytime.monotonic() + 5.0)
         while not is_shutdown() and not client.service_is_ready():
             remaining = discovery_deadline - _pytime.monotonic()
@@ -628,8 +631,8 @@ class ServiceProxy:
             RUNTIME.wait_event(min(remaining, 0.05))
         if is_shutdown():
             raise ROSInterruptException(f"ROS shutdown before calling [{self.resolved_name}]")
-        if _pytime.monotonic() >= deadline:
-            raise ServiceException(f"service [{self.resolved_name}] call timed out")
+        if _pytime.monotonic() >= discovery_deadline:
+            raise ServiceException(f"service [{self.resolved_name}] call timed out before submission")
         future = client.call_async(request)
         done = threading.Event()
         future.add_done_callback(lambda _f: done.set())
@@ -650,22 +653,30 @@ class ServiceProxy:
         exc = future.exception()
         if exc is not None:
             raise ServiceException(str(exc)) from exc
-        return future.result()
+        # A ready future bypasses the wait loop, including when completion
+        # raced with a timeout or shutdown. The server may have acted already.
+        response = future.result()
+        if is_shutdown():
+            raise ROSInterruptException(f"ROS shutdown while calling [{self.resolved_name}]")
+        if _pytime.monotonic() >= deadline:
+            raise ServiceException(f"service [{self.resolved_name}] call timed out (late response)")
+        return response
 
     def call(self, *args: Any, **kwargs: Any) -> Any:
         return self.call_with_timeout(15.0, *args, **kwargs)
 
     def call_with_timeout(self, timeout_sec: float, /, *args: Any, **kwargs: Any) -> Any:
-        """Call a service within a monotonic time budget, including discovery."""
+        """Use one monotonic budget for request creation, discovery and the reply."""
         if not math.isfinite(timeout_sec) or timeout_sec <= 0.0:
             raise ValueError("Service timeout must be finite and positive")
+        deadline = _pytime.monotonic() + timeout_sec
         if self._mode == "mavros_param_get":
             from rcl_interfaces.msg import ParameterType
             from rcl_interfaces.srv import GetParameters
 
             param_id = kwargs.get("param_id") or (args[0] if args else "")
             req = GetParameters.Request(names=[str(param_id)])
-            res = self._call_future(req, timeout_sec)
+            res = self._call_future(req, deadline=deadline)
             if not res.values:
                 return _CompatParamResponse(False)
             val = res.values[0]
@@ -695,7 +706,7 @@ class ServiceProxy:
             else:
                 req.value.type = ParameterType.PARAMETER_INTEGER
                 req.value.integer_value = int(raw_val or 0)
-            res = self._call_future(req, timeout_sec)
+            res = self._call_future(req, deadline=deadline)
             return _CompatParamResponse(
                 bool(res.success),
                 integer=int(getattr(res.value, "integer_value", 0)),
@@ -707,7 +718,7 @@ class ServiceProxy:
             request = args[0]
         else:
             request = populate_ros_message(req_cls(), *args, **kwargs)
-        return self._call_future(request, timeout_sec)
+        return self._call_future(request, deadline=deadline)
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         return self.call(*args, **kwargs)

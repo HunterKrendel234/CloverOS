@@ -238,7 +238,7 @@ public:
           msg->min_range < 0 || msg->max_range <= msg->min_range ||
           msg->range < msg->min_range || msg->range > msg->max_range)
         {
-          height_.invalidate("invalid rangefinder metadata");
+          height_.invalidate("invalid rangefinder metadata", height_time());
           return;
         }
         height_.range(height_time(), stamp_ns(msg->header), msg->range);
@@ -247,7 +247,8 @@ public:
       range_topic_ + "/ground", rclcpp::SensorDataQoS(),
       [this](sensor_msgs::msg::Range::ConstSharedPtr) {
         std::lock_guard<std::mutex> lock(telemetry_mutex_);
-        height_.invalidate("near-only rangefinder sample");
+        height_.invalidate(
+          "near-only rangefinder sample on /ground (missing or stale primary range)", height_time());
       }, subscription_options);
     ev_profile_ = std::make_unique<EvProfile>(
       *this, topic("param/get_parameters"), topic("param/event"));
@@ -292,12 +293,12 @@ public:
               state_.armed && state_.connected && state_.mode == "OFFBOARD" &&
               current_heartbeat(state_) && ev_profile_->confirmed());
           } else {
-            height_.invalidate("invalid PX4 ODOMETRY");
+            height_.invalidate("invalid PX4 ODOMETRY", height_time());
           }
         } else if (auto sample = decode_px4_range(*msg)) {
           height_.echo(height_time(), stamp_ns(msg->header), *sample);
         } else {
-          height_.invalidate("invalid PX4 DISTANCE_SENSOR");
+          height_.invalidate("invalid PX4 DISTANCE_SENSOR", height_time());
         }
       }, subscription_options);
 
@@ -530,7 +531,7 @@ private:
       height_.invalidate("stale FCU heartbeat stamp");
       throw OffboardError("state_watchdog_timeout", "Stale FCU heartbeat stamp");
     }
-    if (const auto * error = height_.problem(height_time(), !state_.armed)) {
+    if (const auto * error = height_.diagnostic(height_time(), !state_.armed)) {
       if (height_.active() && !height_.faulted()) height_.invalidate(error);
       throw OffboardError("height_reference_invalid", error);
     }
@@ -607,7 +608,7 @@ private:
         !std::isfinite(pose.pose.position.y) || !std::isfinite(pose.pose.position.z) ||
         stamp_ns(pose.header) == 0)
       {
-        height_.invalidate("invalid local position");
+        height_.invalidate("invalid local position", height_time());
         return;
       }
       height_.local(height_time(), stamp_ns(pose.header), pose.pose.position.z);

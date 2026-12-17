@@ -135,6 +135,9 @@ def exercise(node, stock):
     ground()
     fixture.range, fixture.echo = 0.03, False
     spin_for(node, 0.5)
+    status = call(ready, Trigger.Request())
+    assert not status.success and "near-only rangefinder sample" in status.message, status.message
+    assert "missing or stale primary range" in status.message, status.message
     assert not takeoff().success
     assert not call(position, SetPosition.Request(z=1.0, auto_arm=True)).success
     fixture.range = 0.08
