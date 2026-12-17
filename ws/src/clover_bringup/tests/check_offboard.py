@@ -14,7 +14,7 @@ from clover_show.animation import Frame
 from clover_show.client import CloverShowNode, SequenceRunner
 from clover_show.ros_control import CloverControl
 from geometry_msgs.msg import PoseStamped, TransformStamped, TwistStamped
-from mavros_msgs.msg import ManualControl, State
+from mavros_msgs.msg import ManualControl, PositionTarget, State
 from mavros_msgs.srv import SetMode
 import rclpy
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
@@ -22,7 +22,8 @@ from rosgraph_msgs.msg import Clock
 from std_srvs.srv import Trigger
 from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
 
-from check_graph import spin_for, spin_until, stop_component
+from check_graph import is_position_yaw, spin_for, spin_until, stop_component
+from height_fixture import HeightFixture, isolated_graph
 
 
 def check_show_rejection(node, heartbeat, targets, setpoints, set_position):
@@ -49,7 +50,8 @@ def check_show_rejection(node, heartbeat, targets, setpoints, set_position):
         recent = [p for p in setpoints if start <= p.header.stamp.sec * 10**9 + p.header.stamp.nanosec
                   < start + 250_000_000]
         assert targets[-1].active and targets[-1].position_in_map.x == 2.0
-        assert recent and all(p.pose.position.x == 2.0 for p in recent), recent
+        assert recent and all(is_position_yaw(p) and p.position.x == 2.0 and p.position.z == 1.0
+                              for p in recent), recent
         print(f"{show.runner.last_task}: active x=2, {len(recent)} setpoints in 250 ms, land calls=0",
               flush=True)
 
@@ -73,7 +75,8 @@ def check_goals(node):
     set_position = node.create_client(SetPosition, "/mock_fcu/set_position")
     navigate = node.create_client(Navigate, "/mock_fcu/navigate")
     get_telemetry = node.create_client(GetTelemetry, "/mock_fcu/get_telemetry")
-    for service in (set_position, navigate, get_telemetry):
+    readiness = node.create_client(Trigger, "/simple_offboard/height_ready")
+    for service in (set_position, navigate, get_telemetry, readiness):
         assert service.wait_for_service(timeout_sec=5.0), service.srv_name
     for source in (state, position, velocity):
         spin_until(node, source.get_subscription_count, "Offboard subscriber did not match")
@@ -84,7 +87,12 @@ def check_goals(node):
         spin_until(node, future.done, f"No response from {service.srv_name}")
         return future.result()
 
+    last_x = 0.0
+    delay_tf = False
+
     def sample(x):
+        nonlocal last_x
+        last_x = x
         pose = PoseStamped()
         pose.header.stamp = node.get_clock().now().to_msg()
         pose.header.frame_id = "map"
@@ -92,6 +100,8 @@ def check_goals(node):
         pose.pose.position.z = 1.0
         pose.pose.orientation.w = 1.0
         position.publish(pose)
+        if delay_tf:
+            return
         transform = TransformStamped()
         transform.header = pose.header
         transform.child_frame_id = "base_link"
@@ -116,10 +126,13 @@ def check_goals(node):
         state.publish(heartbeat)
 
     state_timer = node.create_timer(0.1, publish_state)
+    height = HeightFixture(node, mavros="mock_fcu", publish_pose=False)
+    sample_timer = node.create_timer(0.05, lambda: sample(last_x))
     publish_state()
     sample(0.0)
     spin_until(node, lambda: call(get_telemetry, GetTelemetry.Request(frame_id="map")).connected,
                "No FCU heartbeat")
+    spin_until(node, lambda: call(readiness, Trigger.Request()).success, "Missing mock height stream")
     response = call(set_position, SetPosition.Request(z=1.0, frame_id="map"))
     assert response.success, response.message
 
@@ -127,11 +140,14 @@ def check_goals(node):
     # fixed until the first query for the next goal, as with a delayed pose.
     targets = []
     setpoints = []
-    node.create_subscription(PoseStamped, "/mock_fcu/setpoint_position/local", setpoints.append, 30)
+    legacy = []
+    node.create_subscription(PositionTarget, "/mock_fcu/setpoint_raw/local", setpoints.append, 30)
+    node.create_subscription(PoseStamped, "/mock_fcu/setpoint_position/local", legacy.append, 30)
     node.create_subscription(NavTarget, "/simple_offboard/target", targets.append,
                              QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
     spin_until(node, lambda: targets and targets[-1].active, "No active target")
     sample(0.0)
+    delay_tf = True
     spin_until(node, lambda: (t := target()).x == 0.0 and t.vx == 0.25, "Previous goal was not reached")
     response = call(navigate, Navigate.Request(x=2.0, z=1.0, yaw=math.pi / 2, frame_id="map"))
     assert response.success, response.message
@@ -141,6 +157,7 @@ def check_goals(node):
     assert abs(telemetry.yaw + math.pi / 2) < 1e-5, telemetry
     assert abs(telemetry.vx) < 1e-5 and abs(telemetry.vy + 0.25) < 1e-5 and telemetry.vz == 0.5, telemetry
 
+    delay_tf = False
     sample(2.0)
     spin_until(node, lambda: abs(target().y) < 1e-5, "New goal was not reached")
     response = call(navigate, Navigate.Request(x=math.nan, y=1.0, frame_id="map"))
@@ -150,13 +167,15 @@ def check_goals(node):
     # Use a fixed position, not an interpolated navigate trajectory.
     response = call(set_position, SetPosition.Request(x=2.0, z=1.0, frame_id="map"))
     assert response.success, response.message
-    spin_until(node, lambda: setpoints and setpoints[-1].pose.position.x == 2.0, "No position stream")
+    spin_until(node, lambda: setpoints and setpoints[-1].position.x == 2.0, "No position stream")
+    assert is_position_yaw(setpoints[-1]) and setpoints[-1].position.z == 1.0, setpoints[-1]
     check_show_rejection(node, heartbeat, targets, setpoints, set_position)
 
     heartbeat.mode = "POSCTL"
     publish_state()
     spin_until(node, lambda: not targets[-1].active, "Target stayed active after pilot takeover")
     spin_for(node, 0.1)  # Drain messages already queued by DDS.
+    assert all(is_position_yaw(p) for p in setpoints), "Unexpected velocity request on pilot takeover"
     setpoints.clear()
     spin_for(node, 0.25)
     assert not setpoints, "Setpoints continued after pilot takeover"
@@ -196,12 +215,14 @@ def check_goals(node):
     assert not response.success and "timed out" in response.message, response
     spin_until(node, lambda: targets[-1].active and targets[-1].position_in_map.x == 3.0,
                "Queued request did not reach the server")
-    spin_until(node, lambda: setpoints and setpoints[-1].pose.position.x == 3.0, "Missing late setpoint")
+    spin_until(node, lambda: setpoints and setpoints[-1].position.x == 3.0, "Missing late setpoint")
+    assert is_position_yaw(setpoints[-1]) and setpoints[-1].position.z == 1.0, setpoints[-1]
     print("Serialized requests: expired client wait, late target x=3, no Busy", flush=True)
     heartbeat.connected = False
     publish_state()
     spin_until(node, lambda: not targets[-1].active, "Target survived FCU disconnect")
     spin_for(node, 0.1)
+    assert all(is_position_yaw(p) for p in setpoints), "Unexpected velocity request after disconnect"
     setpoints.clear()
     spin_for(node, 0.25)
     assert not setpoints, "Setpoints continued after FCU disconnect"
@@ -209,10 +230,16 @@ def check_goals(node):
     heartbeat.connected = True
     publish_state()
     spin_until(node, lambda: call(get_telemetry, GetTelemetry.Request()).connected, "Missing FCU recovery")
+    response = call(set_position, SetPosition.Request(x=4.0, z=1.0, frame_id="map"))
+    assert not response.success and not targets[-1].active, "Reconnect revived movement while armed"
     change_mode = True
     response = call(land, Trigger.Request())
     assert response.success, response.message
     assert requested_modes == ["AUTO.LAND", "AUTO.LAND"], requested_modes
+    heartbeat.armed = False
+    publish_state()
+    spin_until(node, lambda: (t := call(get_telemetry, GetTelemetry.Request())).connected and
+               not t.armed and t.mode == "AUTO.LAND", "Missing end of mock flight")
 
     # A mode change while waiting for TF must not become the starting
     # condition of an automatic transition initiated by the older request.
@@ -224,10 +251,13 @@ def check_goals(node):
     results = []
     for interruption in ("pilot", "reconnect", "kill_switch"):
         heartbeat.mode = "OFFBOARD"
+        heartbeat.armed = True
         heartbeat.connected = True
         publish_state()
         spin_until(node, lambda: call(get_telemetry, GetTelemetry.Request(frame_id="base_link")).mode
                    == "OFFBOARD", "Missing initial OFFBOARD")
+        spin_until(node, lambda: call(readiness, Trigger.Request()).success,
+                   "Missing fresh measurements after reconnect")
         requested_modes.clear()
         setpoints.clear()
         transform = TransformStamped()
@@ -262,8 +292,11 @@ def check_goals(node):
         assert not success and expected in message and not count and not modes, results
 
     state_timer.cancel()
+    sample_timer.cancel()
+    height.close()
     spin_until(node, lambda: not call(get_telemetry, GetTelemetry.Request()).connected,
                "Expired heartbeat still reports a connected FCU")
+    assert not legacy, "Position command duplicated on a separate MAVROS queue"
 
 
 def check_land_waits(node):
@@ -278,10 +311,23 @@ def check_land_waits(node):
                "Missing clock or state subscriber")
     heartbeat = State(connected=True, armed=True, mode="OFFBOARD")
     heartbeat.header.stamp.sec = 42
+    last_clock = heartbeat.header.stamp
+    running_since = None
+    height = None
 
     def publish():
-        clock.publish(Clock(clock=heartbeat.header.stamp))
+        nonlocal last_clock
+        # /clock and the telemetry topics have independent DDS subscriptions.
+        # Stamp each sample with a tick that the mock has already published.
+        heartbeat.header.stamp = last_clock
+        if running_since is not None:
+            elapsed = time.monotonic_ns() - running_since
+            last_clock = Clock().clock
+            last_clock.sec, last_clock.nanosec = divmod(42_000_000_000 + elapsed, 10**9)
+        clock.publish(Clock(clock=last_clock))
         state.publish(heartbeat)
+        if running_since is not None:
+            height.send(heartbeat.header.stamp)
 
     def mode_seen():
         future = telemetry.call_async(GetTelemetry.Request(frame_id="base_link"))
@@ -352,33 +398,58 @@ def check_land_waits(node):
     print(f"Frozen clock: expired before late mode={expired}, response={response}", flush=True)
     assert sent == ["AUTO.LAND"]
 
-    # A paused clock must also bound the existing OFFBOARD request loop.
-    # No arming service is provided, and the mock never enters OFFBOARD.
+    # Keep both the normal OFFBOARD timeout and the frozen-clock transition
+    # test. Height evidence must advance through readiness and mode submission.
+    # No arming service is provided and the mock never enters OFFBOARD.
     heartbeat.armed = False
     heartbeat.mode = "MANUAL"
+    height = HeightFixture(node, mavros="mock_land", z=0.08, manual=True)
+    running_since = time.monotonic_ns()
     publish()
     spin_until(node, mode_seen, "Missing mock MANUAL state")
-    sent.clear()
     position = node.create_client(SetPosition, "/mock_land/set_position")
+    readiness = node.create_client(Trigger, "/simple_offboard/height_ready")
     assert position.wait_for_service(timeout_sec=5.0)
-    change = position.call_async(SetPosition.Request(z=1.0, frame_id="map", auto_arm=True))
-    spin_until(node, lambda: sent or change.done(), "No response during prestream")
-    assert sent == ["OFFBOARD"], sent
-    spin_for(node, 1.0)
-    bounded = change.done()
-    if not bounded:
-        # End a stuck prestream even when reproducing a regression.
-        heartbeat.connected = False
-        publish()
-        spin_until(node, change.done, "OFFBOARD still waiting after disconnect")
+    assert readiness.wait_for_service(timeout_sec=5.0)
+
+    def ready():
+        future = readiness.call_async(Trigger.Request())
+        spin_until(node, future.done, "Missing height readiness response")
+        if not future.result().success:
+            spin_for(node, 0.05)
+        return future.result().success
+
+    for freeze in (False, True):
+        sent.clear()
+        spin_until(node, ready, "Ground height did not stabilize")
+        change = position.call_async(SetPosition.Request(z=1.0, frame_id="map", auto_arm=True))
+        spin_until(node, lambda: sent or change.done(), "No response during prestream")
+        assert sent == ["OFFBOARD"], change.result() if change.done() else sent
+        if freeze:
+            # Keep the heartbeat live but freeze ROS time and all height samples.
+            running_since = None
+        spin_for(node, 1.0)
+        bounded = change.done()
+        if not bounded:
+            # End a stuck prestream even when reproducing a regression.
+            heartbeat.connected = False
+            publish()
+            spin_until(node, change.done, "OFFBOARD still waiting after disconnect")
+        print(f"Clock frozen={freeze}: OFFBOARD bounded={bounded}, response={change.result()}", flush=True)
+        assert bounded and not change.result().success
+        if freeze:
+            assert not ready(), "Height stayed ready on a frozen clock"
+            assert "OFFBOARD timed out" not in change.result().message, "Expired height was ignored"
+        else:
+            assert "OFFBOARD timed out" in change.result().message
     timer.cancel()
-    print(f"Frozen clock: OFFBOARD bounded={bounded}, response={change.result()}", flush=True)
+    height.close()
     assert not any(unexpected.values()), "SetMode sent despite interruption during service discovery"
     assert expired and not response.success and "timed out" in response.message
-    assert bounded and not change.result().success and "OFFBOARD timed out" in change.result().message
 
 
 def main():
+    isolated_graph()
     executable = Path(get_package_prefix("clover_core")) / "lib/clover_core/simple_offboard"
     rclpy.init()
     try:

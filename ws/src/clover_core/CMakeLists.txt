@@ -12,6 +12,7 @@ find_package(geometry_msgs REQUIRED)
 find_package(mavros_msgs REQUIRED)
 find_package(OpenCV REQUIRED COMPONENTS core imgproc calib3d imgcodecs)
 find_package(rclcpp REQUIRED)
+find_package(rcl_interfaces REQUIRED)
 find_package(rclcpp_components REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
@@ -69,6 +70,7 @@ add_clover_component(
 add_executable(simple_offboard src/simple_offboard_node.cpp)
 target_compile_features(simple_offboard PUBLIC cxx_std_20)
 ament_target_dependencies(simple_offboard
+  rcl_interfaces
   builtin_interfaces
   clover_msgs
   geometry_msgs
@@ -90,6 +92,11 @@ if(BUILD_TESTING)
   ament_add_gtest(test_flow_timing test/test_flow_timing.cpp)
   target_compile_features(test_flow_timing PRIVATE cxx_std_20)
   target_include_directories(test_flow_timing PRIVATE src)
+  foreach(test IN ITEMS test_height_guard test_px4_height)
+    ament_add_gtest(${test} test/${test}.cpp)
+    target_compile_features(${test} PRIVATE cxx_std_20)
+    target_include_directories(${test} PRIVATE src)
+  endforeach()
   ament_add_gtest(test_offboard_command test/test_offboard_command.cpp)
   ament_target_dependencies(test_offboard_command mavros_msgs)
   target_compile_features(test_offboard_command PRIVATE cxx_std_20)

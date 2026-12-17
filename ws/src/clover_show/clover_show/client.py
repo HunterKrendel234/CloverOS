@@ -11,7 +11,7 @@ import subprocess
 import struct
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from copy import copy
 from dataclasses import replace
 from pathlib import Path, PureWindowsPath
@@ -87,6 +87,7 @@ class SequenceRunner:
         self._cancelled = False
         self._paused = False
         self._closed = False
+        self.height_session: str | None = None
         self.last_task = "No task"
 
     @property
@@ -95,7 +96,8 @@ class SequenceRunner:
             # A frame failure invalidates a Start already collecting telemetry.
             return self._stop_count + self._failure_count
 
-    def start(self, frames: list[Frame], start_at: float, *, stop_count: int | None = None) -> None:
+    def start(self, frames: list[Frame] | Callable[[], list[Frame]], start_at: float, *, stop_count: int | None = None,
+              preflight: Callable[[], str] | None = None) -> None:
         if not math.isfinite(start_at):
             raise ValueError("Animation start time must be finite")
         with self._condition:
@@ -105,6 +107,15 @@ class SequenceRunner:
             self.stop()
             stops = self._stop_count
             thread = self._thread
+        if stop_count is not None and thread and thread.is_alive():
+            # A previous RPC can still be in flight. Its result (including
+            # failure) must precede the next run, without blocking Stop.
+            def replace_after_result():
+                thread.join()
+                self.start(frames, start_at, stop_count=stop_count + 1, preflight=preflight)
+
+            threading.Thread(target=replace_after_result, daemon=True).start()
+            return
         if thread and thread is not threading.current_thread():
             thread.join()
         with self._condition:
@@ -115,12 +126,14 @@ class SequenceRunner:
             if stop_count is not None and self.stop_count != stop_count + 1:
                 LOG.warning("Discarded a show start interrupted during preparation")
                 return
-            self._frames = list(frames)
+            prepare = frames if callable(frames) else None
+            self._frames = [] if prepare else list(frames)
             self._next_at = start_at
             self._cancelled = False
             self._paused = False
-            self.last_task = "No task"
-            self._thread = threading.Thread(target=self._run, name="clever-show-animation", daemon=True)
+            self.last_task = "Checking height" if preflight else "No task"
+            self._thread = threading.Thread(target=self._run, args=(preflight, prepare),
+                                            name="clever-show-animation", daemon=True)
             self._thread.start()
 
     @property
@@ -152,10 +165,23 @@ class SequenceRunner:
             self._paused = False
             self._condition.notify_all()
 
-    def _run(self) -> None:
+    def _run(self, preflight: Callable[[], str] | None, prepare: Callable[[], list[Frame]] | None) -> None:
         failure = None
+        frame = None
         try:
-            for frame in self._frames:
+            # Keep the TCP reader free for Stop. Check before the absolute
+            # schedule, outside the queue lock, without adding a CSV frame.
+            if prepare and not self.cancelled:
+                frames = prepare()
+                with self._condition:
+                    if self._cancelled:
+                        return
+                    self._frames = list(frames)
+                    self._condition.notify_all()
+            if preflight and not self.cancelled and any(
+                    f.action not in ("stand", "led_off") for f in self._frames):
+                self.height_session = preflight()
+            for index, frame in enumerate(self._frames):
                 with self._condition:
                     while not self._cancelled:
                         if self._paused:
@@ -170,6 +196,12 @@ class SequenceRunner:
                     if self._cancelled:
                         return
                     self._next_at += frame.delay
+                    # Preserve the absolute CSV clock. Never compress several
+                    # overdue motion frames into one burst or omit a waypoint.
+                    if (frame.action in ("fly", "arm", "reach_arm", "takeoff", "reach") and frame.delay > 0
+                            and index + 1 < len(self._frames) and self._frames[index + 1].action in ("fly", "land")
+                            and self._next_at <= time.time()):
+                        raise FrameServiceError("Missed CSV motion deadline after delayed service response")
                     self.last_task = frame.action
                 self._execute(frame)
         except FrameCancelled:
@@ -177,14 +209,16 @@ class SequenceRunner:
         except Exception as exc:
             # A stop during discovery supersedes a failure before submission.
             # Preserve refusals and unknown outcomes of requests already sent.
-            if isinstance(exc, FrameServiceError) and self.cancelled:
+            if (frame is None or isinstance(exc, FrameServiceError)) and self.cancelled:
                 return
-            failure = f"Error {frame.action} #{frame.number}: {exc}"
-            LOG.exception("Animation frame %s failed", frame.number)
+            action = "start" if frame is None else f"{frame.action} #{frame.number}"
+            failure = f"Error {action}: {exc}"
+            LOG.exception("Animation %s failed", action)
         finally:
             with self._condition:
                 # The server polls last_task. Keep the failure visible until the next run.
                 self._frames.clear()
+                self.height_session = None
                 if failure:
                     self._cancelled = True
                     self._failure_count += 1
@@ -424,6 +458,16 @@ class CloverShowNode(Node):
             percent = max(0.0, min(1.0, (voltage / cells - empty) / (charged - empty)))
         return round(voltage, 2), round(percent, 2)
 
+    def height_session(self) -> str:
+        response = self.control.height_ready()
+        if response is None:
+            raise FrameServiceError("Height readiness unavailable")
+        if not response.success:
+            raise FrameServiceError(response.message or "Height reference is not ready")
+        if not isinstance(response.message, str) or not response.message:
+            raise FrameServiceError("Height session unavailable")
+        return response.message
+
     def selfcheck(self) -> list[str]:
         service_names = (
             ("navigate", "/navigate"), ("set_position", "/set_position"),
@@ -441,6 +485,10 @@ class CloverShowNode(Node):
         telemetry = self.control.get_telemetry("body")
         if telemetry is None or not telemetry.connected:
             return failures + ["[FCU connection]: Err: Flight telemetry is not available!"]
+        try:
+            self.height_session()
+        except FrameServiceError as exc:
+            failures.append(f"[Height]: Err: {exc}")
         for label, values, limit, prefix in (
             ("Linear velocity estimation", (telemetry.vx, telemetry.vy, telemetry.vz), 0.15,
              ("X", "Y", "Z")),
@@ -517,6 +565,14 @@ class CloverShowNode(Node):
         return result
 
     def _dispatch_frame_request(self, key: str, send: Callable, request: Any, deadline: float) -> Any:
+        # A scheduled Start may outlive a complete height loss and recovery.
+        # Recheck once, after discovery, without holding the Stop lock.
+        expected = self.runner.height_session
+        if expected is not None and key in ("navigate", "set_position"):
+            if self.runner.cancelled:
+                raise FrameCancelled()
+            if self.height_session() != expected:
+                raise FrameServiceError("Height reference changed after Start")
         # Discovery can outlast the frame's FCU checks. Serialize only the
         # final check and submission with stop(), never the response wait.
         with self._frame_condition:
@@ -529,6 +585,7 @@ class CloverShowNode(Node):
                 raise FrameServiceError(f"FCU not ready for {key} (mode: {state.mode})")
             if time.monotonic() >= deadline:
                 raise FrameServiceError(f"Service {key} timed out before submission")
+            self.runner.height_session = None
             return send(request)
 
     def execute_frame(self, frame: Frame) -> None:
@@ -577,11 +634,10 @@ class CloverShowNode(Node):
                 return
             response = self.control.navigate(z=height, frame_id="body", auto_arm=True)
             _require_service_success(response, "Takeoff navigate")
-            for telemetry in self._offboard_positions(frame_id, self.config.flight_takeoff_time):
-                if telemetry.z - start.z >= height - 0.2:
-                    climbed = True
-                    return
-            if not self.runner.cancelled:
+            climbed = self._wait_for_target(
+                frame_id, self.config.flight_takeoff_time, lambda pose: pose.z - start.z >= height - 0.2,
+                vertical_only=True)
+            if not climbed and not self.runner.cancelled:
                 raise RuntimeError("Takeoff climb was not confirmed")
         finally:
             if use_leds and not self.runner.cancelled:
@@ -594,28 +650,41 @@ class CloverShowNode(Node):
                                          frame_id=frame_id, auto_arm=auto_arm)
         _require_service_success(response, "Waypoint navigate")
         timeout = self.config.flight_takeoff_time if auto_arm else self.config.flight_reach_first_point_time
-        for telemetry in self._offboard_positions(frame_id, timeout):
-            if math.dist((frame.x, frame.y, frame.z), (telemetry.x, telemetry.y, telemetry.z)) <= 0.2:
-                return True
-        return False
+        return self._wait_for_target(
+            frame_id, timeout, lambda pose: math.dist((frame.x, frame.y, frame.z), (pose.x, pose.y, pose.z)) <= 0.2)
 
-    def _offboard_positions(self, frame_id: str, timeout: float) -> Iterator[Any]:
+    def _wait_for_target(self, frame_id: str, timeout: float, reached: Callable[[Any], bool], *,
+                         vertical_only: bool = False) -> bool:
         deadline = time.monotonic() + timeout
         while not self.runner.cancelled:
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:
-                return
+                return False
             telemetry = self.control.get_telemetry(frame_id, timeout=min(2.0, remaining))
             if self.runner.cancelled or time.monotonic() >= deadline:
-                return
+                return False
             state = self.connected_state()
             if not state or (telemetry is not None and not telemetry.connected):
                 raise RuntimeError("FCU telemetry is disconnected or stale")
             if not state.armed or state.mode != "OFFBOARD":
                 raise RuntimeError(f"FCU left armed OFFBOARD (mode: {state.mode})")
-            if _valid_position(telemetry) and telemetry.armed and telemetry.mode == "OFFBOARD":
-                yield telemetry
+            if _valid_position(telemetry) and telemetry.armed and telemetry.mode == "OFFBOARD" and reached(telemetry):
+                # A changed origin can satisfy a frame-space test without reaching the waypoint.
+                # Confirm against the active goal. simple_offboard invalidates it on a reset.
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return False
+                error = self.control.get_telemetry("navigate_target", timeout=min(2.0, remaining))
+                if self.runner.cancelled or time.monotonic() >= deadline:
+                    return False
+                if (not self.connected_state() or not _valid_position(error)
+                        or not error.armed or error.mode != "OFFBOARD"):
+                    raise RuntimeError("Active navigation target is unavailable")
+                distance = abs(error.z) if vertical_only else math.hypot(error.x, error.y, error.z)
+                if distance <= 0.2:
+                    return True
             time.sleep(min(0.025, max(0.0, deadline - time.monotonic())))
+        return False
 
     def land(self, use_leds: bool = True) -> None:
         self._landing = True
@@ -1118,27 +1187,42 @@ class ShowNetworkClient:
         if not state or self.node._emergency or (state.armed and state.mode != "OFFBOARD"):
             self.node.get_logger().warning("Animation start requires a connected FCU ready for OFFBOARD")
             return
-        telemetry = self.node.control.get_telemetry(self.config.flight_frame_id)
-        action = self.node.start_action(telemetry, state)
-        frames = self.node.animation.get_output_frames(action)
-        if action.startswith("error") or not frames:
-            self.node.get_logger().error(f"start: no playable frames: {action}")
-            return
-        if self.config.led_use:
-            frames = [*frames, replace(frames[-1], red=0, green=0, blue=0, delay=0, action="led_off")]
-        self.node.runner.start(frames, start_time, stop_count=stop_count)
+        animation = self.node.animation
+
+        def prepare():
+            telemetry = self.node.control.get_telemetry(self.config.flight_frame_id)
+            if animation is not self.node.animation:
+                raise FrameServiceError("Animation replaced during Start")
+            action = self.node.start_action(telemetry, self.node.connected_state())
+            frames = animation.get_output_frames(action)
+            if action.startswith("error") or not frames:
+                raise FrameServiceError(f"No playable frames: {action}")
+            if self.config.led_use:
+                frames = [*frames, replace(frames[-1], red=0, green=0, blue=0, delay=0, action="led_off")]
+            return frames
+
+        self._queue_flight(prepare, start_time, stop_count)
 
     def _takeoff_z(self, z: float) -> None:
         stop_count = self.node.runner.stop_count
-        telemetry = self.node.control.get_telemetry(str(self.config.flight_frame_id))
-        if _valid_position(telemetry) and math.isfinite(z):
-            self._queue_takeoff(Frame(0, telemetry.x, telemetry.y, z, math.nan, 0, 255, 0, 0, "reach_arm"),
-                                stop_count)
+        def prepare():
+            telemetry = self.node.control.get_telemetry(str(self.config.flight_frame_id))
+            if not _valid_position(telemetry) or not math.isfinite(z):
+                raise FrameServiceError("Takeoff requires a valid pose and height")
+            return [Frame(0, telemetry.x, telemetry.y, z, math.nan, 0, 255, 0, 0, "reach_arm")]
+
+        self._queue_flight(prepare, time.time(), stop_count)
 
     def _queue_takeoff(self, frame: Frame, stop_count: int) -> None:
+        self._queue_flight([frame], time.time(), stop_count)
+
+    def _queue_flight(self, frames: list[Frame] | Callable[[], list[Frame]],
+                      start_time: float, stop_count: int) -> None:
         state = self.node.connected_state()
         if state and not self.node._emergency and (not state.armed or state.mode == "OFFBOARD"):
-            self.node.runner.start([frame], time.time(), stop_count=stop_count)
+            # The OFFBOARD service rechecks when the motion frame runs.
+            self.node.runner.start(frames, start_time, stop_count=stop_count,
+                                   preflight=self.node.height_session)
 
     def _move_animation_start(self) -> None:
         telemetry = self.node.control.get_telemetry(str(self.config.flight_frame_id))

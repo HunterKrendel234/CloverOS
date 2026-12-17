@@ -153,6 +153,31 @@ class LegacyFlightTests(unittest.TestCase):
             self.run_example()
         self.assertEqual([name for name, _ in self.calls], ["/navigate"])
 
+    def test_height_failure_aborts_marker_queue_even_if_telemetry_recovers(self):
+        for replies, error, expected in (
+            ([srv.Navigate.Response(message="height not ready"), pose()], "height not ready",
+             ["/navigate"]),
+            ([srv.Navigate.Response(success=True), pose(z=-0.7), pose(z=math.nan), pose()], "unavailable",
+             ["/navigate", "/get_telemetry", "/get_telemetry"]),
+        ):
+            with self.subTest(error=error):
+                self.calls.clear()
+                self.replies = replies
+                with self.assertRaisesRegex(RuntimeError, error):
+                    navigate_wait(z=1, frame_id="body", auto_arm=True)
+                    navigate_wait(z=1, frame_id="aruco_36")
+                self.assertEqual([name for name, _ in self.calls], expected)
+                self.assertTrue(all(r.frame_id == "navigate_target" for _, r in self.calls[1:]))
+                self.assertEqual(len(self.replies), 1)
+
+    def test_land_rejection_does_not_poll_or_retry_after_arrival(self):
+        self.replies = [srv.Navigate.Response(success=True), pose(),
+                        Trigger.Response(message="land refused"), pose(armed=False)]
+        with self.assertRaisesRegex(RuntimeError, "land refused"):
+            self.run_example()
+        self.assertEqual([name for name, _ in self.calls], ["/navigate", "/get_telemetry", "/land"])
+        self.assertEqual(len(self.replies), 1)
+
     def test_service_success_alone_does_not_confirm_arrival(self):
         for sample, error in (
             (pose(connected=False), "disconnected"),

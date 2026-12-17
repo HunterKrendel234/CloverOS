@@ -1,0 +1,304 @@
+#include <gtest/gtest.h>
+
+#include <cmath>
+#include <limits>
+#include "height_guard.hpp"
+
+namespace clover_core
+{
+namespace
+{
+using namespace std::chrono_literals;
+using G = HeightGuard;
+
+G::Time time_at(int ms)
+{
+  const auto elapsed = 30s + std::chrono::milliseconds(ms);
+  return {G::Clock::time_point{} + elapsed, std::chrono::nanoseconds(elapsed).count()};
+}
+
+Px4Odometry odom(int ms, double z = .08, uint8_t count = 0, double vz = 0, double variance = .0025)
+{
+  return {static_cast<uint64_t>(10000 + ms) * 1000, z, vz, count, variance};
+}
+
+void sample(G & g, int ms, double z = .08, double r = .08, uint8_t count = 0,
+  double variance = .0025, bool echo = true)
+{
+  const auto t = time_at(ms);
+  g.local(t, t.ros, z);
+  g.range(t, t.ros, r);
+  if (echo) g.echo(t, t.ros, {static_cast<uint32_t>(10000 + ms), r});
+  g.odometry(t, t.ros, odom(ms, z, count, 0, variance));
+}
+
+G ready()
+{
+  G g;
+  for (int i = 0; i <= 2000; i += 100) sample(g, i);
+  EXPECT_EQ(g.problem(time_at(2000), true), nullptr);
+  return g;
+}
+
+TEST(HeightGuard, GroundNeedsContinuousEvidenceOnAllClocks)
+{
+  G g;
+  for (int i = 0; i < 2000; i += 100) sample(g, i);
+  EXPECT_NE(g.problem(time_at(1999), true), nullptr);
+  sample(g, 2000);
+  EXPECT_EQ(g.problem(time_at(2000), true), nullptr);
+  EXPECT_NE(g.problem(time_at(2351), true), nullptr);
+  EXPECT_NE(g.problem({time_at(2400).tick, time_at(2000).ros}, true), nullptr);
+  EXPECT_NE(g.problem({time_at(2000).tick, time_at(1999).ros}, true), nullptr);
+  sample(g, 2500);
+  EXPECT_NE(g.problem(time_at(2500), true), nullptr);
+  for (int i = 2600; i <= 4500; i += 100) sample(g, i);
+  EXPECT_EQ(g.problem(time_at(4500), true), nullptr);
+}
+
+TEST(HeightGuard, RejectsNearOnlyBarometerUncertaintyAndMissingFcuEvidence)
+{
+  for (int variant = 0; variant < 5; ++variant) {
+    G g;
+    for (int i = 0; i <= 3000; i += 100) {
+      sample(g, i, variant == 1 ? 3.47236 : .08,
+        variant == 0 ? .03 : .08, 0, variant == 2 ? .08 : .0025, variant != 3);
+      if (variant == 4 && i % 500 == 0) g.invalidate("near");
+    }
+    EXPECT_NE(g.problem(time_at(3000), true), nullptr) << variant;
+  }
+}
+
+TEST(HeightGuard, InvalidateDuringWaitEvenWhenTheFeedReturnsBeforeCommit)
+{
+  auto g = ready();
+  const auto revision = g.revision();
+  sample(g, 2100, .08, .08, 1);
+  EXPECT_NE(revision, g.revision());
+  EXPECT_NE(g.problem(time_at(2100), true), nullptr);
+  for (int i = 2200; i <= 4300; i += 100) sample(g, i, .08, .08, 1);
+  EXPECT_EQ(g.problem(time_at(4300), true), nullptr);
+}
+
+TEST(HeightGuard, EitherSignAndCounterRolloverLatchUntilConnectedDisarm)
+{
+  for (const auto delta : {4.582596, -4.582596, .969161, .0}) {
+    G g;
+    sample(g, 100, 4.645487, .08, 255);
+    ASSERT_EQ(g.problem(time_at(100), false), nullptr);
+    g.begin();
+    const auto t = time_at(200);
+    g.odometry(t, t.ros, odom(200, 4.645487 - delta, 0));
+    ASSERT_TRUE(g.faulted());
+    g.end();
+    g.state(true, true, false, false);
+    g.state(false, false, true, true);
+    for (int i = 300; i <= 3000; i += 100) sample(g, i);
+    EXPECT_NE(g.problem(time_at(3000), false), nullptr);
+    g.state(false, true, false, false);
+    EXPECT_NE(g.problem(time_at(3000), true), nullptr);
+    for (int i = 3100; i <= 5200; i += 100) sample(g, i);
+    EXPECT_EQ(g.problem(time_at(5200), true), nullptr);
+  }
+}
+
+TEST(HeightGuard, NormalMotionIsDistinctFromDiscontinuity)
+{
+  G g;
+  for (int ms = 100; ms <= 2000; ms += 100) {
+    const auto t = time_at(ms);
+    const double z = .08 + ms * .001;
+    g.range(t, t.ros, z);
+    g.echo(t, t.ros, {static_cast<uint32_t>(10000 + ms), z});
+    g.odometry(t, t.ros, odom(ms, z, 0, 1.0));
+    g.local(t, t.ros, z);
+    ASSERT_EQ(g.problem(t, false), nullptr);
+    g.begin();
+  }
+  g.odometry(time_at(2100), time_at(2100).ros, odom(2100, .08, 0, 1.0));
+  EXPECT_TRUE(g.faulted());
+}
+
+TEST(HeightGuard, DoesNotRecoverInFlightFromHiddenGapsInvalidOrReplayedSamples)
+{
+  for (int variant = 0; variant < 8; ++variant) {
+    auto g = ready();
+    g.begin();
+    const auto t = time_at(2100);
+    switch (variant) {
+      case 0: g.range(t, t.ros, NAN); break;
+      case 1: g.local(t, t.ros, 4.645); break;
+      case 2: g.echo(t, t.ros, {12000, .08}); break;
+      case 3: g.odometry(t, t.ros, odom(2000)); break;
+      case 4: g.range(t, t.ros + 1, .08); break;
+      case 5: g.invalidate("near"); break;
+      case 6: sample(g, 2400); break;
+      case 7: g.state(true, false, true, false); break;
+    }
+    EXPECT_TRUE(g.faulted()) << variant;
+    sample(g, variant == 6 ? 2500 : 2200);
+    EXPECT_TRUE(g.faulted()) << variant;
+    EXPECT_NE(g.problem(time_at(2500), false), nullptr);
+  }
+}
+
+TEST(HeightGuard, MovingOutOfTheGroundWindowDoesNotInvalidateAnArmedTfWait)
+{
+  auto g = ready();
+  const auto revision = g.revision();
+  const auto session = g.start_revision();
+  g.begin();
+  sample(g, 2100, .13, .13);
+  EXPECT_EQ(g.problem(time_at(2100), false), nullptr);
+  EXPECT_NE(g.problem(time_at(2100), true), nullptr);
+  EXPECT_EQ(revision, g.revision());
+  EXPECT_NE(session, g.start_revision());
+}
+
+TEST(HeightGuard, AsynchronousFlightStreamsWithIndependentRates)
+{
+  auto g = ready();
+  g.begin();
+  // Interleave ODOMETRY at about 30 Hz, pose at 20 Hz and range at 10 Hz.
+  for (int i = 1; i <= 3500; ++i) {
+    const auto t = time_at(2000 + i);
+    const double z = .08 + 0.0005 * i;
+    if (i % 33 == 0) g.odometry(t, t.ros, odom(2000 + i, z, 0, .5));
+    if (i % 50 == 0) g.local(t, t.ros, z);
+    if (i % 104 == 0) g.range(t, t.ros, z);
+    if (i % 100 == 0) g.echo(t, t.ros, {static_cast<uint32_t>(12000 + i), z});
+    ASSERT_EQ(g.problem(t, false), nullptr) << i;
+  }
+  const auto next = time_at(5510);
+  g.echo(next, next.ros, {15510, 1.83});
+  EXPECT_FALSE(g.faulted());
+  g.odometry(time_at(5520), next.ros, odom(5520, 1.84, 1, .5));
+  EXPECT_TRUE(g.faulted());
+}
+// Interleaved 5 Hz solution status and 20 Hz odometry. An absolute
+// horizontal fix alone must never re-enable a position stream.
+TEST(HeightGuard, CorroborateVisualReacquisitionAcrossBothArrivalOrders)
+{
+  for (int variant = 0; variant < 25; ++variant) {
+    SCOPED_TRACE(variant);
+    G g;
+    auto packet = [](int ms, uint8_t counter) {
+        return Px4Odometry{static_cast<uint64_t>(10000 + ms) * 1000, 0.8, 0, counter,
+          0.0015, 0.25, 0.5, 0, 0, 0, 0, 1, 0.008, 0.008};
+      };
+    auto other = [&g](int ms) {
+        const auto t = time_at(ms);
+        g.local(t, t.ros, .8);
+        g.range(t, t.ros, .8);
+        g.echo(t, t.ros, {static_cast<uint32_t>(10000 + ms), .8});
+      };
+    auto status = [&g](int ms, uint16_t flags) {
+        const auto t = time_at(ms);
+        g.solution(t, t.ros, {static_cast<uint64_t>(10000 + ms) * 1000, flags});
+      };
+    const auto t0 = time_at(100);
+    const auto t = time_at(200);
+    auto prev = packet(100, 255);
+    g.odometry(t0, t0.ros, prev);
+    other(100);
+    status(100, variant == 12 ? 0x37f : 0x16f);
+    g.begin();
+    g.position_stream(variant != 10);
+    if (variant == 1) status(175, 0x37f);
+    if (variant != 2) {
+      g.vision(t, {t.ros, variant == 14 ? 1.0 : 0.25, .5, .8, 0});
+    }
+    auto after = packet(200, 1);
+    after.var_x = after.var_y = .005;
+    after.x -= .062;
+    after.y -= .042;
+    after.yaw -= .0037;
+    if (variant == 3) after.z -= 4.582596;
+    if (variant == 4) after.reset_counter = 2;
+    if (variant == 5) after.reset_counter = 0;
+    if (variant == 6) after.variance = .01;
+    if (variant == 7) after.var_x = .008;
+    if (variant == 8) after.yaw = .25;
+    if (variant == 9) after.x = 2;
+    const auto revision = g.revision();
+    g.odometry(t, t.ros, after, variant != 11);
+    if (variant < 2) {
+      ASSERT_TRUE(g.verifying());
+      EXPECT_NE(g.revision(), revision);
+    }
+    const auto trial_revision = g.revision();
+    const auto conflict = time_at(215);
+    switch (variant) {
+      case 18: g.range(conflict, conflict.ros, 2.4); break;
+      case 19: g.echo(conflict, conflict.ros, {10215, 2.4}); break;
+      case 20: g.local(conflict, conflict.ros, .88); break;
+      case 21: g.vision(conflict, {conflict.ros, 3.0, .5, .8, 0}); break;
+      case 22:
+        g.cancel();
+        g.end();
+        break;
+      default: break;
+    }
+    if (variant >= 18 && variant <= 22) EXPECT_TRUE(g.faulted());
+    if (variant != 1 && variant != 13) status(230, variant == 15 ? 0x10 : 0x37f);
+    for (int ms = 250; ms <= 600; ms += 50) {
+      const auto now = time_at(ms);
+      after.time_usec = static_cast<uint64_t>(10000 + ms) * 1000;
+      if (variant == 16 && ms == 250) after.z += .06;
+      if (variant == 23 && ms <= 300) after.z += .025;
+      if (variant != 17) g.vision(now, {now.ros, .25, .5, .8, 0});
+      g.odometry(now, now.ros, after, variant != 24);
+      other(ms);
+      if (variant == 17 && ms == 300) {
+        EXPECT_TRUE(g.verifying());
+        EXPECT_EQ(g.alignments(), 0u);
+      }
+    }
+    ASSERT_FALSE(g.verifying());
+    EXPECT_EQ(g.faulted(), variant >= 2);
+    EXPECT_EQ(g.alignments(), variant < 2 ? 1u : 0u);
+    if (variant < 2) EXPECT_NE(g.revision(), trial_revision);
+  }
+}
+
+TEST(HeightGuard, ReacquisitionNeedsAnotherHealthyStatusEdge)
+{
+  for (bool restore : {false, true}) {
+    G g;
+    auto packet = [&g](int ms, uint8_t count, double variance) {
+        const auto t = time_at(ms);
+        g.local(t, t.ros, .8);
+        g.range(t, t.ros, .8);
+        g.echo(t, t.ros, {static_cast<uint32_t>(10000 + ms), .8});
+        g.vision(t, {t.ros, .25, .5, .8, 0});
+        const auto us = static_cast<uint64_t>(10000 + ms) * 1000;
+        g.odometry(t, t.ros, {us, .8, 0, count, .0015, .25, .5, 0, 0, 0, 0, 1,
+          variance, variance}, true);
+      };
+    auto status = [&g](int ms, uint16_t flags) {
+        const auto t = time_at(ms);
+        g.solution(t, t.ros, {static_cast<uint64_t>(10000 + ms) * 1000, flags});
+      };
+    status(100, 0x16f);
+    packet(100, 10, .008);
+    g.begin();
+    g.position_stream(true);
+    packet(150, 12, .005);
+    packet(200, 12, .005);
+    packet(250, 12, .005);
+    ASSERT_TRUE(g.verifying());
+    status(300, 0x37f);
+    ASSERT_EQ(g.alignments(), 1u);
+    status(500, restore ? 0x16f : 0x37f);
+    packet(500, 12, .008);
+    packet(550, 14, .005);
+    packet(600, 14, .005);
+    packet(650, 14, .005);
+    status(700, 0x37f);
+    EXPECT_EQ(g.alignments(), restore ? 2u : 1u);
+    EXPECT_EQ(g.faulted(), !restore);
+    EXPECT_FALSE(g.verifying());
+  }
+}
+}  // namespace
+}  // namespace clover_core

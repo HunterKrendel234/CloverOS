@@ -26,6 +26,7 @@ from std_srvs.srv import Trigger
 
 
 FCU_STATE_TIMEOUT = 3.0
+MAV_CMD_COMPONENT_ARM_DISARM = 400
 
 
 class FrameServiceError(RuntimeError):
@@ -51,6 +52,7 @@ class CloverControl:
             "set_attitude": node.create_client(SetAttitude, "/set_attitude"),
             "set_rates": node.create_client(SetRates, "/set_rates"),
             "get_telemetry": node.create_client(GetTelemetry, "/get_telemetry"),
+            "height_ready": node.create_client(Trigger, "/simple_offboard/height_ready"),
             "land": node.create_client(Trigger, "/land"),
             "release": node.create_client(Trigger, "/simple_offboard/release"),
             "emergency_land": node.create_client(Trigger, "/emergency_land"),
@@ -63,6 +65,10 @@ class CloverControl:
         }
 
     def call(self, key: str, request: Any, timeout: float = 5.0) -> Any | None:
+        # Only simple_offboard revalidates the height source at the arm transition.
+        if ((key == "arming" and request.value) or
+                (key == "command_long" and request.command == MAV_CMD_COMPONENT_ARM_DISARM and request.param1)):
+            raise FrameServiceError("Show arming requires a guarded auto_arm request")
         dispatch = self._frame_dispatch if key in ("navigate", "set_position", "land") else None
 
         def stopped_before_send() -> None:
@@ -125,6 +131,11 @@ class CloverControl:
         request = GetTelemetry.Request()
         request.frame_id = frame_id
         return self.call("get_telemetry", request, timeout=timeout)
+
+    def height_ready(self) -> Any | None:
+        if not self.clients["height_ready"].service_is_ready():
+            return None
+        return self.call("height_ready", Trigger.Request(), timeout=0.5)
 
     def navigate(self, *, x: float = math.nan, y: float = math.nan, z: float = math.nan,
                  yaw: float = math.nan, speed: float = 1.0, frame_id: str = "map",

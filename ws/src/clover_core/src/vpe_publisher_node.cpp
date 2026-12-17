@@ -27,6 +27,7 @@
 #include <tf2_ros/static_transform_broadcaster.hpp>
 #include <tf2_ros/transform_listener.hpp>
 
+#include "height_guard.hpp"
 #include "vision_timing.hpp"
 
 using namespace std::chrono_literals;
@@ -86,6 +87,12 @@ public:
     const auto output_cov_topic = declare_parameter<std::string>(
       "output_cov_topic", "/vpe_publisher/vpe_cov");
     const auto output_qos = rclcpp::QoS(1).reliable();
+    if (frame_id_ == "aruco_map_detected" && offset_frame_id_ == "aruco_map") {
+      aligned_publisher_ = create_publisher<geometry_msgs::msg::PoseStamped>(
+        "/vpe_publisher/aligned_vision", output_qos);
+      registration_publisher_ = create_publisher<geometry_msgs::msg::TransformStamped>(
+        "/vpe_publisher/registration", output_qos);
+    }
     if (declare_parameter<bool>("publish_pose_cov", false)) {
       covariance_publisher_ = create_publisher<geometry_msgs::msg::PoseWithCovarianceStamped>(
         output_cov_topic, output_qos);
@@ -145,6 +152,19 @@ public:
             (!local_poses_.empty() && stamp <= local_poses_.back().stamp))
           {
             return;
+          }
+          if (registration_publisher_ && !fcu_state_.armed && !local_poses_.empty()) {
+            const auto & previous = local_poses_.back();
+            const auto dt = (stamp - previous.stamp).seconds();
+            if (std::abs(p.z - previous.transform.getOrigin().z()) >
+              HeightGuard::range_noise + HeightGuard::speed_limit * dt)
+            {
+              // Never interpolate through a ground origin change. Use the
+              // existing two-frame measured alignment, without a Z correction.
+              local_poses_.clear();
+              candidate_.reset();
+              reset_offset_ = true;
+            }
           }
           local_poses_.push_back({stamp, tf2::Transform(rotation, tf2::Vector3(p.x, p.y, p.z))});
           if (local_poses_.size() > 32) {
@@ -482,6 +502,27 @@ private:
         zero_timer_->cancel();
       }
       publish_estimate(output);
+      // Only a real, accepted ArUco observation with a measured map offset.
+      // Never publish the force-init pose as evidence of vision acquisition.
+      if (aligned_publisher_ && offset_initialized_) {
+        // Unlike /tf_static, this evidence is volatile and timestamped with
+        // the accepted observation. TF caches outlive an FCU reconnect.
+        const auto anchor = local ? local : fresh_local_pose(stamp);
+        if (anchor) {
+          const auto delta = anchor->getOrigin() - vpe_transform.getOrigin();
+          if (std::hypot(delta.x(), delta.y()) <= EvTransition::xy_noise &&
+            std::abs(delta.z()) <= HeightGuard::range_noise &&
+            anchor->getRotation().angleShortestPath(orientation) <= EvTransition::yaw_noise)
+          {
+            geometry_msgs::msg::TransformStamped registration;
+            registration.header = output.header;
+            registration.child_frame_id = offset_frame_id_;
+            registration.transform = tf2::toMsg(offset_);
+            registration_publisher_->publish(registration);
+          }
+        }
+        aligned_publisher_->publish(output);
+      }
       last_raw_position_ = raw_position;
       last_raw_rotation_ = raw_rotation;
       last_vpe_stamp_ = stamp;
@@ -541,6 +582,8 @@ private:
   std::shared_ptr<tf2_ros::TransformListener> transform_listener_;
   std::shared_ptr<tf2_ros::StaticTransformBroadcaster> static_transform_broadcaster_;
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr publisher_;
+  rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr aligned_publisher_;
+  rclcpp::Publisher<geometry_msgs::msg::TransformStamped>::SharedPtr registration_publisher_;
   rclcpp::Publisher<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr covariance_publisher_;
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr pose_sub_, local_position_sub_;
   rclcpp::Subscription<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr pose_cov_sub_;

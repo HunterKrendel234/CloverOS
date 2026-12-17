@@ -27,6 +27,7 @@
 #include <mavros_msgs/msg/altitude.hpp>
 #include <mavros_msgs/msg/attitude_target.hpp>
 #include <mavros_msgs/msg/manual_control.hpp>
+#include <mavros_msgs/msg/mavlink.hpp>
 #include <mavros_msgs/msg/position_target.hpp>
 #include <mavros_msgs/msg/state.hpp>
 #include <mavros_msgs/msg/status_text.hpp>
@@ -61,6 +62,8 @@
 #include <clover_msgs/srv/set_yaw.hpp>
 #include <clover_msgs/srv/set_yaw_rate.hpp>
 
+#include "height_guard.hpp"
+#include "ev_profile.hpp"
 #include "offboard_command.hpp"
 
 using namespace std::chrono_literals;
@@ -224,6 +227,80 @@ public:
       [this](PoseStamped::ConstSharedPtr msg) { handle_local_position(*msg); },
       subscription_options);
 
+    // Independent of the terrain TF path, which can wait for future transforms.
+    height_range_sub_ = create_subscription<sensor_msgs::msg::Range>(
+      range_topic_, rclcpp::SensorDataQoS(),
+      [this](sensor_msgs::msg::Range::ConstSharedPtr msg) {
+        std::lock_guard<std::mutex> lock(telemetry_mutex_);
+        if (msg->header.frame_id != "rangefinder" ||
+          msg->radiation_type != sensor_msgs::msg::Range::INFRARED ||
+          !std::isfinite(msg->min_range) || !std::isfinite(msg->max_range) ||
+          msg->min_range < 0 || msg->max_range <= msg->min_range ||
+          msg->range < msg->min_range || msg->range > msg->max_range)
+        {
+          height_.invalidate("invalid rangefinder metadata");
+          return;
+        }
+        height_.range(height_time(), stamp_ns(msg->header), msg->range);
+      }, subscription_options);
+    near_sub_ = create_subscription<sensor_msgs::msg::Range>(
+      range_topic_ + "/ground", rclcpp::SensorDataQoS(),
+      [this](sensor_msgs::msg::Range::ConstSharedPtr) {
+        std::lock_guard<std::mutex> lock(telemetry_mutex_);
+        height_.invalidate("near-only rangefinder sample");
+      }, subscription_options);
+    ev_profile_ = std::make_unique<EvProfile>(
+      *this, topic("param/get_parameters"), topic("param/event"));
+    registration_sub_ = create_subscription<TransformStamped>(
+      "/vpe_publisher/registration", rclcpp::SensorDataQoS().keep_last(1),
+      [this](TransformStamped::ConstSharedPtr msg) {
+        std::lock_guard<std::mutex> lock(telemetry_mutex_);
+        const auto stamp = stamp_ns(msg->header);
+        if (msg->header.frame_id == local_frame_ && msg->child_frame_id == "aruco_map" &&
+          state_.connected && current_heartbeat(state_) && stamp > registration_epoch_ &&
+          HeightGuard::fresh(stamp, now().nanoseconds()))
+        {
+          registration_ = *msg;
+          registration_revision_ = height_.revision();
+        } else {
+          registration_.reset();
+        }
+      }, subscription_options);
+    aligned_sub_ = create_subscription<PoseStamped>(
+      "/vpe_publisher/aligned_vision", rclcpp::SensorDataQoS(),
+      [this](PoseStamped::ConstSharedPtr msg) {
+        if (msg->header.frame_id != local_frame_) return;
+        std::lock_guard<std::mutex> lock(telemetry_mutex_);
+        const auto & p = msg->pose.position;
+        tf2::Quaternion q;
+        tf2::fromMsg(msg->pose.orientation, q);
+        const auto yaw = std::abs(q.length2() - 1.0) < 1e-5 ? tf2::getYaw(q) : NAN;
+        height_.vision(height_time(), {stamp_ns(msg->header), p.x, p.y, p.z, yaw});
+      }, subscription_options);
+    px4_sub_ = create_subscription<mavros_msgs::msg::Mavlink>(
+      "/uas1/mavlink_source", rclcpp::SensorDataQoS().keep_last(100),
+      [this](mavros_msgs::msg::Mavlink::ConstSharedPtr msg) {
+        if (msg->sysid != 1 || msg->compid != 1 || msg->header.frame_id != "ep:1000" ||
+          (msg->msgid != 331 && msg->msgid != 132 && msg->msgid != 230)) return;
+        std::lock_guard<std::mutex> lock(telemetry_mutex_);
+        if (msg->msgid == 230) {
+          height_.solution(height_time(), stamp_ns(msg->header),
+            decode_px4_solution(*msg).value_or(Px4Solution{}));
+        } else if (msg->msgid == 331) {
+          if (auto sample = decode_px4_odometry(*msg)) {
+            height_.odometry(height_time(), stamp_ns(msg->header), *sample,
+              state_.armed && state_.connected && state_.mode == "OFFBOARD" &&
+              current_heartbeat(state_) && ev_profile_->confirmed());
+          } else {
+            height_.invalidate("invalid PX4 ODOMETRY");
+          }
+        } else if (auto sample = decode_px4_range(*msg)) {
+          height_.echo(height_time(), stamp_ns(msg->header), *sample);
+        } else {
+          height_.invalidate("invalid PX4 DISTANCE_SENSOR");
+        }
+      }, subscription_options);
+
     if (!body_frame_.empty() && !terrain_frame_.empty()) {
       if (terrain_frame_mode_ == "altitude") {
         altitude_sub_ = create_subscription<mavros_msgs::msg::Altitude>(
@@ -247,7 +324,6 @@ public:
     arming_client_ = create_client<mavros_msgs::srv::CommandBool>(topic("cmd/arming"));
     set_mode_client_ = create_client<mavros_msgs::srv::SetMode>(topic("set_mode"));
 
-    position_pub_ = create_publisher<PoseStamped>(topic("setpoint_position/local"), 1);
     position_raw_pub_ = create_publisher<PositionTarget>(topic("setpoint_raw/local"), 1);
     attitude_pub_ = create_publisher<PoseStamped>(topic("setpoint_attitude/attitude"), 1);
     attitude_raw_pub_ = create_publisher<mavros_msgs::msg::AttitudeTarget>(
@@ -258,6 +334,27 @@ public:
     target_pub_ = create_publisher<clover_msgs::msg::NavTarget>(
       "/simple_offboard/target", rclcpp::QoS(1).transient_local());
 
+    height_ready_service_ = create_service<std_srvs::srv::Trigger>(
+      "/simple_offboard/height_ready",
+      [this](const std_srvs::srv::Trigger::Request::SharedPtr,
+        std_srvs::srv::Trigger::Response::SharedPtr response) {
+        std::lock_guard<std::mutex> lock(telemetry_mutex_);
+        try {
+          const auto state = check_state_locked();
+          if (state.armed && state.mode != "OFFBOARD") {
+            throw std::runtime_error("Pilot owns the armed vehicle");
+          }
+          check_height_locked();
+          if (height_.verifying()) throw std::runtime_error("Verifying visual alignment");
+          response->success = true;
+          // A scheduled Show compares this opaque token with the one it
+          // observed at Start, even if the source has since recovered.
+          response->message = height_session_ + std::to_string(height_.start_revision());
+        } catch (const std::exception & error) {
+          response->success = false;
+          response->message = error.what();
+        }
+      }, rclcpp::ServicesQoS(), telemetry_group_);
     get_telemetry_service_ = create_service<clover_msgs::srv::GetTelemetry>(
       "get_telemetry",
       [this](const clover_msgs::srv::GetTelemetry::Request::SharedPtr request,
@@ -336,7 +433,7 @@ public:
       "/simple_offboard/release",
       [this](const std_srvs::srv::Trigger::Request::SharedPtr request,
         std_srvs::srv::Trigger::Response::SharedPtr response) { release(*request, *response); },
-      rclcpp::ServicesQoS(), service_group_);
+      rclcpp::ServicesQoS(), timer_group_);
 
     setpoint_timer_ = create_wall_timer(
       std::chrono::duration<double>(1.0 / setpoint_rate_),
@@ -403,6 +500,42 @@ private:
     return tf_buffer_.canTransform(target, source, stamp, tf_timeout(timeout));
   }
 
+  static int64_t stamp_ns(const std_msgs::msg::Header & header)
+  {
+    const auto & t = header.stamp;
+    if (t.sec < 0 || t.nanosec >= 1000000000U) return 0;
+    return static_cast<int64_t>(t.sec) * 1000000000LL + t.nanosec;
+  }
+
+  HeightGuard::Time height_time() const
+  {
+    return {SteadyClock::now(), now().nanoseconds()};
+  }
+
+  bool current_heartbeat(const mavros_msgs::msg::State & state) const
+  {
+    const auto stamp = stamp_ns(state.header);
+    const auto current = now().nanoseconds();
+    return stamp > 0 && stamp <= current && current - stamp <= state_timeout_.nanoseconds();
+  }
+
+  void check_height_locked()
+  {
+    if ((height_.verifying() || alignment_seen_ != height_.alignments()) &&
+      !ev_profile_->confirmed())
+    {
+      height_.invalidate("lost verified EKF2 profile");
+    }
+    if (!current_heartbeat(state_)) {
+      height_.invalidate("stale FCU heartbeat stamp");
+      throw OffboardError("state_watchdog_timeout", "Stale FCU heartbeat stamp");
+    }
+    if (const auto * error = height_.problem(height_time(), !state_.armed)) {
+      if (height_.active() && !height_.faulted()) height_.invalidate(error);
+      throw OffboardError("height_reference_invalid", error);
+    }
+  }
+
   void handle_state(const mavros_msgs::msg::State & state)
   {
     mavros_msgs::msg::State previous;
@@ -410,6 +543,17 @@ private:
       std::lock_guard<std::mutex> lock(telemetry_mutex_);
       command_history_.observe(
         state_, state, receipt_age(state_received_) > state_timeout_.seconds(), land_only_in_offboard_);
+      ev_profile_->connection(state.connected && current_heartbeat(state),
+        !state_.connected || receipt_age(state_received_) > state_timeout_.seconds());
+      height_.state(!state.connected || !current_heartbeat(state), !state.armed, state.mode == "OFFBOARD",
+        !state_.connected || receipt_age(state_received_) > state_timeout_.seconds());
+      if (!state.connected || !state_.connected || !current_heartbeat(state) ||
+        (state_.armed && !state.armed) || receipt_age(state_received_) > state_timeout_.seconds())
+      {
+        registration_.reset();
+        registration_epoch_ = now().nanoseconds();
+      }
+      if (state_.armed && !state.armed) height_.invalidate("FCU disarmed");
       previous = state_;
       state_ = state;
       state_received_ = SteadyClock::now();
@@ -459,6 +603,14 @@ private:
   {
     {
       std::lock_guard<std::mutex> lock(telemetry_mutex_);
+      if (pose.header.frame_id != local_frame_ || !std::isfinite(pose.pose.position.x) ||
+        !std::isfinite(pose.pose.position.y) || !std::isfinite(pose.pose.position.z) ||
+        stamp_ns(pose.header) == 0)
+      {
+        height_.invalidate("invalid local position");
+        return;
+      }
+      height_.local(height_time(), stamp_ns(pose.header), pose.pose.position.z);
       local_position_ = pose;
       local_position_received_ = SteadyClock::now();
     }
@@ -533,6 +685,19 @@ private:
     }
   }
 
+  void wait_for_alignment()
+  {
+    // The telemetry group and the timer remain free. A delayed Show frame
+    // or navigate_wait must never observe an arrival in the disputed frame.
+    while (rclcpp::ok()) {
+      {
+        std::lock_guard<std::mutex> lock(telemetry_mutex_);
+        if (!height_.verifying() || height_.problem(height_time(), false)) return;
+      }
+      std::this_thread::sleep_for(5ms);
+    }
+  }
+
   void get_telemetry(
     const clover_msgs::srv::GetTelemetry::Request & request,
     clover_msgs::srv::GetTelemetry::Response & response)
@@ -572,17 +737,19 @@ private:
     std::optional<TransformStamped> pose;
     std::optional<Vector3Stamped> linear;
     try {
-      if (!tf_buffer_.canTransform(frame_id, fcu_frame_, latest)) {
-        wait_transform(frame_id, fcu_frame_, latest, telemetry_transform_timeout_);
+      if (!relative_to_target) {
+        if (!tf_buffer_.canTransform(frame_id, fcu_frame_, latest)) {
+          wait_transform(frame_id, fcu_frame_, latest, telemetry_transform_timeout_);
+        }
+        auto transform = tf_buffer_.lookupTransform(frame_id, fcu_frame_, latest);
+        const auto & header = transform.header;
+        if ((header.stamp.sec != 0 || header.stamp.nanosec != 0) &&
+          timed_out(header, local_position_timeout_))
+        {
+          throw tf2::ExtrapolationException("Telemetry transform is stale");
+        }
+        pose = std::move(transform);
       }
-      auto transform = tf_buffer_.lookupTransform(frame_id, fcu_frame_, latest);
-      const auto & header = transform.header;
-      if ((header.stamp.sec != 0 || header.stamp.nanosec != 0) &&
-        timed_out(header, local_position_timeout_))
-      {
-        throw tf2::ExtrapolationException("Telemetry transform is stale");
-      }
-      pose = std::move(transform);
     } catch (const tf2::TransformException & error) {
       RCLCPP_DEBUG(get_logger(), "%s", error.what());
     }
@@ -617,14 +784,46 @@ private:
         response.cell_voltage = battery.cell_voltage[0];
       }
     }
+    if (marker_frame(frame_id)) {
+      std::lock_guard<std::recursive_mutex> lock(control_mutex_);
+      std::lock_guard<std::mutex> telemetry_lock(telemetry_mutex_);
+      try {
+        check_map_locked(true, false);
+      } catch (const std::runtime_error &) {
+        return;
+      }
+    }
     if (relative_to_target) {
       tf2::Transform local_from_target;
-      {
+      for (;;) {
+        wait_for_alignment();
         std::lock_guard<std::recursive_mutex> lock(control_mutex_);
-        if (!target_active_ || timed_out(target_tf_, local_position_timeout_)) {
+        std::lock_guard<std::mutex> telemetry_lock(telemetry_mutex_);
+        if (!target_active_ || !rclcpp::ok() ||
+          height_.problem(height_time(), !state_.armed) || !state_.connected ||
+          !state_.armed || state_.mode != "OFFBOARD" ||
+          !current_heartbeat(state_) || receipt_age(state_received_) > state_timeout_.seconds()) {
           return;
         }
+        if (height_.verifying()) continue;
+        try {
+          check_map_locked(marker_frame(setpoint_position_.header.frame_id) ||
+            marker_frame(setpoint_altitude_.header.frame_id) || marker_frame(yaw_frame_id_), false);
+        } catch (const std::runtime_error &) {
+          return;
+        }
+        if (!HeightGuard::fresh(stamp_ns(target_tf_.header), now().nanoseconds()) ||
+          (alignment_seen_ != height_.alignments() && !ev_profile_->confirmed())) return;
+        // Use the very same local sample that passed the height guard. A
+        // queued map -> base_link TF can still describe the pre-reset pose.
+        pose.emplace();
+        const auto & p = local_position_.pose;
+        pose->transform.translation.x = p.position.x;
+        pose->transform.translation.y = p.position.y;
+        pose->transform.translation.z = p.position.z;
+        pose->transform.rotation = p.orientation;
         tf2::fromMsg(target_tf_.transform, local_from_target);
+        break;
       }
       const auto target_from_local = local_from_target.inverse();
       if (pose) {
@@ -665,6 +864,7 @@ private:
   {
     const auto age = receipt_age(state_received_);
     if (age > state_timeout_.seconds()) {
+      if (height_.active()) height_.invalidate("FCU heartbeat lost");
       RCLCPP_WARN(get_logger(),
         "MAVROS state callback age %.3f s (limit %.3f s, matched publishers %zu)",
         age, state_timeout_.seconds(), state_sub_->get_publisher_count());
@@ -788,9 +988,10 @@ private:
   mavros_msgs::msg::State check_offboard_transition_locked(bool allow_prestream = false)
   {
     const auto state = check_state_locked();
+    check_height_locked();
     if (!wait_armed_ || setpoint_type_ == NONE || command_history_.transition_interrupted ||
       (state.mode != "OFFBOARD" &&
-      !(allow_prestream && preoffboard_mode_ && state.mode == *preoffboard_mode_)))
+      !(allow_prestream && !state.armed && preoffboard_mode_ && state.mode == *preoffboard_mode_)))
     {
       throw OffboardError("transition_aborted", "OFFBOARD transition was cancelled");
     }
@@ -917,11 +1118,26 @@ private:
     return type == NAVIGATE || type == NAVIGATE_GLOBAL || type == POSITION;
   }
 
+  void check_transform_stamp(const std_msgs::msg::Header & header) const
+  {
+    // tf2 uses a zero stamp for static transforms and identity.
+    if ((header.stamp.sec != 0 || header.stamp.nanosec != 0) &&
+      !HeightGuard::fresh(stamp_ns(header), now().nanoseconds()))
+    {
+      throw tf2::ExtrapolationException("Position transform is stale or in the future");
+    }
+  }
+
   PoseStamped resolve_position(PointStamped position, PointStamped altitude)
   {
     position.header.stamp = altitude.header.stamp = builtin_interfaces::msg::Time{};
     const auto xy = tf_buffer_.transform(position, local_frame_);
     const auto z = tf_buffer_.transform(altitude, local_frame_);
+    if (position.header.frame_id != local_frame_) check_transform_stamp(xy.header);
+    if (altitude.header.frame_id != local_frame_) check_transform_stamp(z.header);
+    if (!std::isfinite(xy.point.x) || !std::isfinite(xy.point.y) || !std::isfinite(z.point.z)) {
+      throw tf2::TransformException("Non-finite local target");
+    }
     PoseStamped pose;
     pose.header = xy.header;
     pose.pose.position = xy.point;
@@ -929,10 +1145,97 @@ private:
     return pose;
   }
 
+  bool marker_frame(std::string frame) const
+  {
+    // Clever Show's floor can be a child of either map or aruco_map.
+    // Follow the same latest TF ancestry used to resolve the command.
+    for (uint32_t depth = 0; depth < tf2::BufferCore::MAX_GRAPH_DEPTH; ++depth) {
+      if (frame.empty() || frame == local_frame_) return false;
+      if (frame.rfind("aruco_", 0) == 0) return true;
+      std::string parent;
+      if (!tf_buffer_._getParent(frame, tf2::TimePointZero, parent)) return false;
+      frame = std::move(parent);
+    }
+    return true;  // A cyclic graph cannot be used as an independent local frame.
+  }
+
+  // The surveyed map is static in TF, but VPE can replace its registration
+  // after a blackout. Compare to the original registration across commands,
+  // including Show frames and partial altitude/yaw updates.
+  void check_map_locked(bool using_map, bool commit = true)
+  {
+    if (!using_map) return;
+    const rclcpp::Time latest(0, 0, get_clock()->get_clock_type());
+    if (!map_anchor_ && !tf_buffer_.canTransform(local_frame_, "aruco_map", latest)) {
+      return;  // A directly detected marker need not belong to a surveyed map.
+    }
+    const auto tf = tf_buffer_.lookupTransform(local_frame_, "aruco_map", latest);
+    check_transform_stamp(tf.header);
+    tf2::Transform current;
+    tf2::fromMsg(tf.transform, current);
+    tf2::Transform anchor;
+    if (map_anchor_) {
+      anchor = *map_anchor_;
+    } else {
+      // Start a route only with a measured registration from this session.
+      // A stale transient-local TF must never authorize the first map goal.
+      if (!registration_ || registration_revision_ != height_.revision() ||
+        !HeightGuard::fresh(stamp_ns(registration_->header), now().nanoseconds()))
+      {
+        throw std::runtime_error("No current ArUco registration");
+      }
+      tf2::fromMsg(registration_->transform, anchor);
+      constexpr double precision = std::numeric_limits<float>::epsilon();
+      if (!((current.getOrigin() - anchor.getOrigin()).length() <= precision &&
+        current.getRotation().angleShortestPath(anchor.getRotation()) <= precision))
+      {
+        throw std::runtime_error("ArUco registration and TF disagree");
+      }
+    }
+    const auto delta = current.getOrigin() - anchor.getOrigin();
+    if (!(std::hypot(delta.x(), delta.y()) <= EvTransition::xy_noise &&
+      std::abs(delta.z()) <= EvTransition::rng_noise &&
+      current.getRotation().angleShortestPath(anchor.getRotation()) <= EvTransition::yaw_noise))
+    {
+      throw tf2::TransformException("ArUco map registration changed");
+    }
+    if (commit && !map_anchor_) map_anchor_ = anchor;
+  }
+
+  // Repeated set_position calls must not rebaseline a displaced floor or
+  // marker. This projection is a comparison only, never a setpoint.
+  const tf2::Transform & registered_frame_locked(const std::string & frame)
+  {
+    auto it = registered_frames_.find(frame);
+    if (it == registered_frames_.end()) {
+      tf2::Transform relative;
+      const auto tf = tf_buffer_.lookupTransform("aruco_map", frame, tf2::TimePointZero);
+      check_transform_stamp(tf.header);
+      tf2::fromMsg(tf.transform, relative);
+      it = registered_frames_.emplace(frame, *map_anchor_ * relative).first;
+    }
+    const auto current = tf_buffer_.lookupTransform(local_frame_, frame, tf2::TimePointZero);
+    check_transform_stamp(current.header);
+    tf2::Quaternion rotation;
+    tf2::fromMsg(current.transform.rotation, rotation);
+    if (!(it->second.getRotation().angleShortestPath(rotation) <= EvTransition::yaw_noise)) {
+      throw tf2::TransformException("ArUco child frame orientation changed");
+    }
+    return it->second;
+  }
+
+  tf2::Vector3 registered_point_locked(const PointStamped & goal)
+  {
+    return registered_frame_locked(goal.header.frame_id) *
+           tf2::Vector3(goal.point.x, goal.point.y, goal.point.z);
+  }
+
   Vector3Stamped resolve_velocity(Vector3Stamped velocity)
   {
     velocity.header.stamp = builtin_interfaces::msg::Time{};
-    return tf_buffer_.transform(velocity, local_frame_);
+    auto result = tf_buffer_.transform(velocity, local_frame_);
+    if (velocity.header.frame_id != local_frame_) check_transform_stamp(result.header);
+    return result;
   }
 
   float transform_yaw(
@@ -945,7 +1248,37 @@ private:
     tf2::Quaternion q;
     q.setRPY(0.0, 0.0, yaw);
     quaternion.quaternion = tf2::toMsg(q);
-    return static_cast<float>(tf2::getYaw(tf_buffer_.transform(quaternion, target).quaternion));
+    const auto transformed = tf_buffer_.transform(quaternion, target);
+    if (source != target && stamp.sec == 0 && stamp.nanosec == 0) {
+      check_transform_stamp(transformed.header);
+    }
+    return static_cast<float>(tf2::getYaw(transformed.quaternion));
+  }
+
+  // Only while holding both control and telemetry locks. Never prolong a
+  // loss timeout with a periodic brake, even when confirmation later fails.
+  void brake_once_locked()
+  {
+    if (brake_sent_ || !height_.active() ||
+      (!is_position_control(setpoint_type_) && setpoint_type_ != VELOCITY) ||
+      !setpoint_stream_started_ || wait_armed_ || land_request_pending_ ||
+      command_history_.transition_interrupted || !state_.connected || !state_.armed ||
+      state_.mode != "OFFBOARD" || receipt_age(state_received_) > state_timeout_.seconds() ||
+      !current_heartbeat(state_)) return;
+    try {
+      check_manual_control_locked();
+      PositionTarget brake;
+      brake.header.stamp = now();
+      brake.header.frame_id = local_frame_;
+      brake.coordinate_frame = PositionTarget::FRAME_LOCAL_NED;
+      brake.type_mask = PositionTarget::IGNORE_PX | PositionTarget::IGNORE_PY |
+        PositionTarget::IGNORE_PZ | PositionTarget::IGNORE_AFX | PositionTarget::IGNORE_AFY |
+        PositionTarget::IGNORE_AFZ | PositionTarget::IGNORE_YAW | PositionTarget::IGNORE_YAW_RATE;
+      position_raw_pub_->publish(brake);
+      brake_sent_ = true;
+    } catch (const std::runtime_error & error) {
+      RCLCPP_WARN(get_logger(), "Height fault, brake suppressed: %s", error.what());
+    }
   }
 
   void publish(const rclcpp::Time & stamp)
@@ -953,15 +1286,52 @@ private:
     if (setpoint_type_ == NONE) {
       return;
     }
+    // Lock order is control -> telemetry. Serialize the final send with
+    // invalidation in the telemetry callbacks, including the first service send.
+    std::lock_guard<std::mutex> telemetry_lock(telemetry_mutex_);
+    const auto state = wait_armed_ ? check_offboard_transition_locked(true) : check_state_locked();
+    if (!wait_armed_ && (!state.armed || state.mode != "OFFBOARD" ||
+      command_history_.transition_interrupted))
+    {
+      throw OffboardError("fcu_state_changed", "Pilot or FCU interrupted OFFBOARD");
+    }
+    if (height_.active()) check_height_locked();
     position_raw_msg_.header.stamp = stamp;
 
     const bool position_control = is_position_control(setpoint_type_);
+    height_.position_stream(position_control && !wait_armed_ && !land_request_pending_);
+    if (height_.verifying()) {
+      brake_once_locked();
+      return;
+    }
+    if (alignment_seen_ != height_.alignments()) {
+      alignment_seen_ = height_.alignments();
+      if (setpoint_type_ == NAVIGATE || setpoint_type_ == NAVIGATE_GLOBAL) {
+        nav_start_ = local_position_;
+        nav_start_.header.stamp = stamp;
+      }
+      RCLCPP_INFO(get_logger(), "Revalidated visual alignment and local height");
+    }
     if (position_control) {
       try {
-        setpoint_pose_local_ = resolve_position(setpoint_position_, setpoint_altitude_);
-      } catch (const tf2::TransformException & error) {
-        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 10000,
-          "can't transform position setpoint: %s", error.what());
+        auto next = resolve_position(setpoint_position_, setpoint_altitude_);
+        const auto & a = accepted_projection_;
+        const auto & b = next.pose.position;
+        const bool xy = marker_frame(setpoint_position_.header.frame_id);
+        const bool z = marker_frame(setpoint_altitude_.header.frame_id);
+        if (xy != map_xy_ || z != map_z_) {
+          throw tf2::TransformException("ArUco position parent changed");
+        }
+        check_map_locked(xy || z || marker_frame(yaw_frame_id_));
+        if ((xy && std::hypot(b.x - a.x, b.y - a.y) > EvTransition::xy_noise) ||
+          (z && std::abs(b.z - a.z) > EvTransition::rng_noise))
+        {
+          throw tf2::TransformException("ArUco target projection changed");
+        }
+        setpoint_pose_local_ = std::move(next);
+      } catch (const std::runtime_error & error) {
+        height_.invalidate("position transform lost");
+        throw OffboardError("position_transform_lost", error.what());
       }
       if (setpoint_pose_local_.header.frame_id.empty()) {
         return;
@@ -971,9 +1341,17 @@ private:
     if (setpoint_type_ == VELOCITY) {
       try {
         setpoint_velocity_local_ = resolve_velocity(setpoint_velocity_);
-      } catch (const tf2::TransformException & error) {
-        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 10000,
-          "can't transform velocity: %s", error.what());
+        if (map_velocity_ != marker_frame(setpoint_velocity_.header.frame_id)) {
+          throw tf2::TransformException("ArUco velocity parent changed");
+        }
+        check_map_locked(marker_frame(setpoint_velocity_.header.frame_id) ||
+          marker_frame(yaw_frame_id_));
+        if (map_anchor_ && map_velocity_) {
+          registered_frame_locked(setpoint_velocity_.header.frame_id);
+        }
+      } catch (const std::runtime_error & error) {
+        height_.invalidate("velocity transform lost");
+        throw OffboardError("velocity_transform_lost", error.what());
       }
       if (setpoint_velocity_local_.header.frame_id.empty()) {
         return;
@@ -982,15 +1360,23 @@ private:
 
     if (yaw_type_ == YAW_ANGLE) {
       try {
-        yaw_local_ = transform_yaw(
+        const auto next_yaw = transform_yaw(
           setpoint_yaw_, yaw_frame_id_, local_frame_, builtin_interfaces::msg::Time{});
-        yaw_local_valid_ = true;
+        if (map_anchor_ && map_yaw_) registered_frame_locked(yaw_frame_id_);
+        if ((map_yaw_ != marker_frame(yaw_frame_id_)) ||
+          (map_yaw_ && std::abs(std::remainder(
+            next_yaw - accepted_yaw_, 2.0 * M_PI)) > EvTransition::yaw_noise))
+        {
+          throw tf2::TransformException("ArUco yaw projection changed");
+        }
+        yaw_local_ = next_yaw;
       } catch (const tf2::TransformException & error) {
+        if (position_control || setpoint_type_ == VELOCITY) {
+          height_.invalidate("yaw transform lost");
+          throw OffboardError("yaw_transform_lost", error.what());
+        }
         RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 10000,
           "can't transform yaw setpoint: %s", error.what());
-        if (!yaw_local_valid_ && (position_control || setpoint_type_ == VELOCITY)) {
-          return;
-        }
       }
     }
 
@@ -999,11 +1385,7 @@ private:
     }
 
     if (setpoint_type_ == NAVIGATE || setpoint_type_ == NAVIGATE_GLOBAL) {
-      Point start;
-      {
-        std::lock_guard<std::mutex> lock(telemetry_mutex_);
-        start = nav_start_.pose.position;
-      }
+      const auto start = nav_start_.pose.position;
       const double route_distance = distance(start, setpoint_pose_local_.pose.position);
       const double route_time = route_distance / nav_speed_;
       double passed = route_time == 0.0 ? 1.0 :
@@ -1022,7 +1404,6 @@ private:
       if (yaw_type_ == TOWARDS) {
         yaw_local_ = std::atan2(position_msg_.pose.position.y - start.y,
           position_msg_.pose.position.x - start.x);
-        yaw_local_valid_ = true;
       }
       tf2::Quaternion q;
       q.setRPY(0.0, 0.0, yaw_local_);
@@ -1030,7 +1411,9 @@ private:
     }
 
     if (setpoint_type_ == POSITION) {
-      position_msg_ = setpoint_pose_local_;
+      // For a Show "arm" frame, hold the captured start until the FCU
+      // confirms armed OFFBOARD, just as for navigate.
+      position_msg_ = wait_armed_ ? nav_start_ : setpoint_pose_local_;
       tf2::Quaternion q;
       q.setRPY(0.0, 0.0, yaw_local_);
       position_msg_.pose.orientation = tf2::toMsg(q);
@@ -1038,17 +1421,24 @@ private:
 
     if (position_control) {
       position_msg_.header.stamp = stamp;
-      if (yaw_type_ == YAW_ANGLE || yaw_type_ == TOWARDS) {
-        position_pub_->publish(position_msg_);
+      // One publisher and one MAVROS queue for position, yaw rate and
+      // invalidation. Separate position/raw subscriptions can reorder them.
+      PositionTarget target;
+      target.header = position_msg_.header;
+      target.coordinate_frame = PositionTarget::FRAME_LOCAL_NED;
+      target.type_mask = PositionTarget::IGNORE_VX | PositionTarget::IGNORE_VY |
+        PositionTarget::IGNORE_VZ | PositionTarget::IGNORE_AFX |
+        PositionTarget::IGNORE_AFY | PositionTarget::IGNORE_AFZ;
+      if (yaw_type_ == YAW_RATE_MODE) {
+        target.type_mask |= PositionTarget::IGNORE_YAW;
+        target.yaw_rate = setpoint_rates_.z;
       } else {
-        position_raw_msg_.type_mask = PositionTarget::IGNORE_VX |
-          PositionTarget::IGNORE_VY | PositionTarget::IGNORE_VZ |
-          PositionTarget::IGNORE_AFX | PositionTarget::IGNORE_AFY |
-          PositionTarget::IGNORE_AFZ | PositionTarget::IGNORE_YAW;
-        position_raw_msg_.yaw_rate = setpoint_rates_.z;
-        position_raw_msg_.position = position_msg_.pose.position;
-        position_raw_pub_->publish(position_raw_msg_);
+        target.type_mask |= PositionTarget::IGNORE_YAW_RATE;
+        target.yaw = yaw_local_;
       }
+      target.position = position_msg_.pose.position;
+      position_raw_pub_->publish(target);
+      brake_sent_ = false;
       if (!setpoint_tf_.child_frame_id.empty() &&
         rclcpp::Time(setpoint_tf_.header.stamp, get_clock()->get_clock_type()) < stamp)
       {
@@ -1078,6 +1468,7 @@ private:
       position_raw_msg_.yaw = yaw_local_;
       position_raw_msg_.yaw_rate = setpoint_rates_.z;
       position_raw_pub_->publish(position_raw_msg_);
+      brake_sent_ = false;
     }
 
     if (setpoint_type_ == ATTITUDE) {
@@ -1124,11 +1515,10 @@ private:
           return;
         }
       }
+      publish(now());
     } catch (const OffboardError & error) {
       reset_setpoint_state("setpoint_timer", error.reason, error.what());
-      return;
     }
-    publish(now());
   }
 
   void publish_state()
@@ -1196,6 +1586,13 @@ private:
     target.active = true;
     target.frame_id = active_target_frame_id_;
     target.marker_id = active_target_marker_id_;
+    if (local_frame_ == "map") {
+      // Report exactly the endpoint validated for this publication. A second
+      // lookup may already reflect a different static map registration.
+      target.position_in_map = setpoint_pose_local_.pose.position;
+      target_pub_->publish(target);
+      return;
+    }
     target.position_in_map.x = NAN;
     target.position_in_map.y = NAN;
     target.position_in_map.z = NAN;
@@ -1251,21 +1648,38 @@ private:
     double latitude, double longitude, float thrust, float speed, std::string frame_id,
     bool auto_arm, bool & success, std::string & response_message)
   {
-    const auto stamp = now();
     success = false;
     const CommandGuard command(busy_);
     try {
       if (!command) {
         throw std::runtime_error("Busy");
       }
-      uint64_t revision;
+      uint64_t revision, height_revision;
+      // Show's existing emergency controller calls set_attitude without
+      // auto_arm. It cannot consume a position or restart navigation.
+      const bool direct_attitude = request_type == ATTITUDE && !auto_arm;
+      {
+        std::lock_guard<std::mutex> telemetry_lock(telemetry_mutex_);
+        revision = command_history_.revision;
+      }
+      if (!direct_attitude) wait_for_alignment();
+      const auto stamp = now();
       {
         std::lock_guard<std::mutex> telemetry_lock(telemetry_mutex_);
         check_state_locked();
+        if (auto_arm && state_.armed && state_.mode != "OFFBOARD") {
+          throw std::runtime_error("Pilot owns the armed vehicle");
+        }
+        if (!direct_attitude && (height_.faulted() || auto_arm || is_position_control(request_type))) {
+          check_height_locked();
+        }
+        height_revision = height_.revision();
         if (auto_arm) {
           check_manual_control_locked();
         }
-        revision = command_history_.revision;
+        if (revision != command_history_.revision) {
+          throw std::runtime_error("Command interrupted while waiting for alignment");
+        }
       }
       if (frame_id.empty()) {
         frame_id = local_frame_;
@@ -1345,6 +1759,9 @@ private:
       }
 
       std::unique_lock<std::recursive_mutex> lock(control_mutex_);
+      if (!target_active_ && !target_frame_.empty() && frame_id == target_frame_) {
+        throw std::runtime_error("No active navigation target");
+      }
       if (std::isfinite(yaw_rate) && request_type > RATES && setpoint_type_ == ATTITUDE) {
         throw std::runtime_error("Yaw rate cannot be set in attitude mode.");
       }
@@ -1460,7 +1877,56 @@ private:
       if (auto_arm) {
         check_manual_control_locked();
       }
+      const bool map_xy = position_control && marker_frame(next_position.header.frame_id);
+      const bool map_z = position_control && marker_frame(next_altitude.header.frame_id);
+      const bool map_yaw = next_local_yaw && marker_frame(next_yaw_frame);
+      const bool map_velocity = next_type == VELOCITY && marker_frame(next_velocity.header.frame_id);
+      const bool uses_map = map_xy || map_z || map_yaw || map_velocity ||
+        ((position_control || next_type == VELOCITY) && marker_frame(frame_id));
+      const bool guarded = position_control || uses_map || auto_arm || height_.active();
+      auto projection = next_local_pose.pose.position;
+      if (direct_attitude) {
+        height_.end();  // Keep the navigation fault latched.
+      } else if (guarded || height_.faulted()) {
+        check_height_locked();
+        if (height_.verifying()) throw std::runtime_error("Verifying visual alignment");
+        if (height_.revision() != height_revision) {
+          throw std::runtime_error("Height changed while preparing the setpoint");
+        }
+        try {
+          check_map_locked(uses_map);
+          if (map_anchor_ && map_velocity) registered_frame_locked(next_velocity.header.frame_id);
+          if (map_anchor_ && map_yaw) registered_frame_locked(next_yaw_frame);
+          if (map_anchor_ && map_xy) {
+            const auto xy = registered_point_locked(next_position);
+            projection.x = xy.x();
+            projection.y = xy.y();
+          }
+          if (map_anchor_ && map_z) {
+            projection.z = registered_point_locked(next_altitude).z();
+          }
+          const auto & resolved = next_local_pose.pose.position;
+          if ((map_xy && !(std::hypot(projection.x - resolved.x,
+              projection.y - resolved.y) <= EvTransition::xy_noise)) ||
+            (map_z && !(std::abs(projection.z - resolved.z) <= EvTransition::rng_noise)))
+          {
+            throw tf2::TransformException("ArUco command disagrees with the registered map");
+          }
+        } catch (const tf2::TransformException &) {
+          height_.invalidate("unverified ArUco map");
+          throw;
+        }
+        height_.begin();
+      }
       const auto publish_stamp = now();
+      // Preserve the projection of each accepted component across timer ticks
+      // and partial commands. Several small map shifts must not accumulate.
+      accepted_projection_ = projection;
+      if (next_local_yaw && (!map_yaw_ || std::isfinite(yaw))) accepted_yaw_ = *next_local_yaw;
+      map_xy_ = map_xy;
+      map_z_ = map_z;
+      map_yaw_ = map_yaw;
+      map_velocity_ = map_velocity;
       setpoint_type_ = next_type;
       setpoint_position_ = std::move(next_position);
       setpoint_altitude_ = std::move(next_altitude);
@@ -1471,12 +1937,11 @@ private:
       setpoint_pose_local_ = std::move(next_local_pose);
       setpoint_velocity_local_ = std::move(next_local_velocity);
       if (to_auto_arm) {
+        nav_start_ = local;
         setpoint_stream_started_.reset();
-        yaw_local_valid_ = false;
       }
       if (next_local_yaw) {
         yaw_local_ = *next_local_yaw;
-        yaw_local_valid_ = true;
       }
       if (request_type == NAVIGATE_GLOBAL) {
         setpoint_lat_ = latitude;
@@ -1506,7 +1971,7 @@ private:
       if (std::isfinite(pitch_rate)) setpoint_rates_.y = pitch_rate;
       if (std::isfinite(thrust)) setpoint_thrust_ = thrust;
 
-      wait_armed_ = auto_arm;
+      wait_armed_ = to_auto_arm;
       command_history_.transition_interrupted = false;
       preoffboard_mode_.reset();
       if (auto_arm && state.mode != "OFFBOARD") {
@@ -1520,12 +1985,17 @@ private:
         deactivate_target();
       }
       commit_lock.unlock();
-      publish(publish_stamp);
+      try {
+        publish(publish_stamp);
+      } catch (const OffboardError & error) {
+        reset_setpoint_state("command", error.reason, error.what());
+        throw;
+      }
       setpoint_timer_->reset();
       publish_state();
       lock.unlock();
 
-      if (auto_arm) {
+      if (to_auto_arm) {
         try {
           offboard_and_arm();
           std::lock_guard<std::recursive_mutex> final_lock(control_mutex_);
@@ -1648,7 +2118,21 @@ private:
         source, reason, state.mode.c_str(), state.armed, state.connected, wait_armed_, detail);
     }
     setpoint_timer_->cancel();
+    {
+      std::lock_guard<std::mutex> telemetry_lock(telemetry_mutex_);
+      // A stale packet may already have reached PX4 between reset and receipt
+      // of the new odometry. Replace it once with a frame-independent zero
+      // velocity request, only while this stream still owns armed OFFBOARD.
+      // No mode request, no retry and no stream masking the FCU loss timeout.
+      if (height_.faulted()) brake_once_locked();
+      brake_sent_ = false;
+      height_.end();
+      alignment_seen_ = height_.alignments();
+    }
     setpoint_stream_started_.reset();
+    map_anchor_.reset();
+    registered_frames_.clear();
+    map_xy_ = map_z_ = map_yaw_ = map_velocity_ = false;
     setpoint_type_ = NONE;
     nav_from_sp_flag_ = false;
     wait_armed_ = false;
@@ -1658,7 +2142,6 @@ private:
     setpoint_pose_local_.header.frame_id.clear();
     setpoint_velocity_local_.header.frame_id.clear();
     yaw_frame_id_.clear();
-    yaw_local_valid_ = false;
     deactivate_target();
     publish_state();
   }
@@ -1706,6 +2189,13 @@ private:
   void release(
     const std_srvs::srv::Trigger::Request &, std_srvs::srv::Trigger::Response & response)
   {
+    std::lock_guard<std::recursive_mutex> lock(control_mutex_);
+    {
+      std::lock_guard<std::mutex> telemetry_lock(telemetry_mutex_);
+      ++command_history_.revision;
+      command_history_.transition_interrupted = true;
+      height_.cancel();
+    }
     reset_setpoint_state("release_service", "release_requested");
     response.success = true;
   }
@@ -1729,6 +2219,22 @@ private:
   std::recursive_mutex control_mutex_;
   mavros_msgs::msg::State state_;
   CommandHistory command_history_;
+  HeightGuard height_;
+  std::optional<tf2::Transform> map_anchor_;
+  std::map<std::string, tf2::Transform> registered_frames_;
+  geometry_msgs::msg::Point accepted_projection_;
+  float accepted_yaw_{0};
+  bool map_xy_{false}, map_z_{false}, map_yaw_{false}, map_velocity_{false};
+  std::optional<TransformStamped> registration_;
+  int64_t registration_epoch_{0};
+  uint64_t registration_revision_{0};
+  bool brake_sent_{false};
+  uint64_t alignment_seen_{0};
+  std::unique_ptr<EvProfile> ev_profile_;
+  rclcpp::Subscription<PoseStamped>::SharedPtr aligned_sub_;
+  rclcpp::Subscription<TransformStamped>::SharedPtr registration_sub_;
+  const std::string height_session_{
+    "height/" + std::to_string(SteadyClock::now().time_since_epoch().count()) + "/"};
   std::optional<SteadyClock::time_point> state_received_, local_position_received_;
   mavros_msgs::msg::StatusText status_text_;
   mavros_msgs::msg::ManualControl manual_control_;
@@ -1750,7 +2256,6 @@ private:
   float setpoint_thrust_{0.0F}, nav_speed_{0.0F};
   double setpoint_lat_{NAN}, setpoint_lon_{NAN};
   float yaw_local_{0.0F};
-  bool yaw_local_valid_{false};
   std::optional<SteadyClock::time_point> setpoint_stream_started_;
   bool wait_armed_{false};
   bool land_request_pending_{false};
@@ -1764,7 +2269,7 @@ private:
   rclcpp::CallbackGroup::SharedPtr service_group_, timer_group_, telemetry_group_, range_group_, tf_group_;
   rclcpp::Client<mavros_msgs::srv::CommandBool>::SharedPtr arming_client_;
   rclcpp::Client<mavros_msgs::srv::SetMode>::SharedPtr set_mode_client_;
-  rclcpp::Publisher<PoseStamped>::SharedPtr position_pub_, attitude_pub_;
+  rclcpp::Publisher<PoseStamped>::SharedPtr attitude_pub_;
   rclcpp::Publisher<PositionTarget>::SharedPtr position_raw_pub_;
   rclcpp::Publisher<mavros_msgs::msg::AttitudeTarget>::SharedPtr attitude_raw_pub_;
   rclcpp::Publisher<mavros_msgs::msg::Thrust>::SharedPtr thrust_pub_;
@@ -1778,7 +2283,9 @@ private:
   rclcpp::Subscription<mavros_msgs::msg::ManualControl>::SharedPtr manual_control_sub_;
   rclcpp::Subscription<PoseStamped>::SharedPtr local_position_sub_;
   rclcpp::Subscription<mavros_msgs::msg::Altitude>::SharedPtr altitude_sub_;
-  rclcpp::Subscription<sensor_msgs::msg::Range>::SharedPtr range_sub_;
+  rclcpp::Subscription<sensor_msgs::msg::Range>::SharedPtr range_sub_, height_range_sub_, near_sub_;
+  rclcpp::Subscription<mavros_msgs::msg::Mavlink>::SharedPtr px4_sub_;
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr height_ready_service_;
   rclcpp::Service<clover_msgs::srv::GetTelemetry>::SharedPtr get_telemetry_service_;
   rclcpp::Service<clover_msgs::srv::Navigate>::SharedPtr navigate_service_;
   rclcpp::Service<clover_msgs::srv::NavigateGlobal>::SharedPtr navigate_global_service_;

@@ -19,7 +19,7 @@ import cv2
 from clover_msgs.msg import LedState, NavTarget
 from clover_msgs.srv import SetPosition, SetVelocity
 from composition_interfaces.srv import LoadNode
-from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
+from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, TransformStamped
 from mavros_msgs.msg import OpticalFlowRad, PositionTarget, State, TimesyncStatus
 import numpy as np
 import rclpy
@@ -35,6 +35,19 @@ from sensor_msgs.msg import Image, Range
 from tf2_msgs.msg import TFMessage
 
 from check_flow import check_flow_frames
+from height_fixture import HeightFixture, isolated, isolated_graph, verify_router
+
+
+IGNORE_ACCEL = PositionTarget.IGNORE_AFX | PositionTarget.IGNORE_AFY | PositionTarget.IGNORE_AFZ
+POSITION = IGNORE_ACCEL | PositionTarget.IGNORE_VX | PositionTarget.IGNORE_VY | PositionTarget.IGNORE_VZ
+POSITION_YAW = POSITION | PositionTarget.IGNORE_YAW_RATE
+POSITION_RATE = POSITION | PositionTarget.IGNORE_YAW
+ZERO_VELOCITY = (IGNORE_ACCEL | PositionTarget.IGNORE_PX | PositionTarget.IGNORE_PY | PositionTarget.IGNORE_PZ |
+                 PositionTarget.IGNORE_YAW | PositionTarget.IGNORE_YAW_RATE)
+
+
+def is_position_yaw(sample):
+    return sample.coordinate_frame == PositionTarget.FRAME_LOCAL_NED and sample.type_mask == POSITION_YAW
 
 
 def stop_component(child):
@@ -120,6 +133,40 @@ def check_mavros_flow(node, peer, reliable):
         assert (duration, range_age, distance, temperature, quality) == (33333, 0, -1.0, 0, 123)
         np.testing.assert_allclose((x, y, gx, gy, gz), (0.125, -0.25, 0.03125, -0.0625, -0.5),
                                    atol=1e-6, rtol=0)
+    finally:
+        node.destroy_publisher(publisher)
+
+
+def check_mavros_raw(node, peer, reliable):
+    """Verify SET_POSITION_TARGET_LOCAL_NED on the isolated UDP peer."""
+    isolated()
+    assert peer.getsockname()[0] == "127.0.0.1"
+    publisher = node.create_publisher(PositionTarget, "/mavros/setpoint_raw/local", reliable)
+    try:
+        spin_until(node, publisher.get_subscription_count, "Missing MAVROS raw setpoint subscriber")
+        # Wire masks are fixed by MAVLink. Enforce the mask and coordinates
+        # independently of the values defined in the ROS message.
+        for mask, wire_mask in ((POSITION_YAW, 0x9F8), (POSITION_RATE, 0x5F8), (ZERO_VELOCITY, 0xDC7)):
+            sample = PositionTarget(coordinate_frame=PositionTarget.FRAME_LOCAL_NED, type_mask=mask)
+            sample.header.stamp = node.get_clock().now().to_msg()
+            sample.header.frame_id = "map"
+            if mask != ZERO_VELOCITY:
+                sample.position.x, sample.position.y, sample.position.z = 1.25, -2.0, 0.75
+                if mask == POSITION_YAW:
+                    sample.yaw = 0.25
+                else:
+                    sample.yaw_rate = 0.375
+            publisher.publish(sample)
+            _, *fields, actual_mask, system, component, frame = read_mavlink(
+                peer, 84, "<I11fHBBB", time.monotonic() + 5.0)
+            assert (actual_mask, system, component, frame) == (wire_mask, 1, 1, 1), (
+                actual_mask, system, component, frame)
+            ned = (0.0, 0.0, 0.0) if mask == ZERO_VELOCITY else (-2.0, 1.25, -0.75)
+            # MAVROS transforms ENU position and yaw and negates yaw rate,
+            # even for ignored fields. Velocity and acceleration remain zero.
+            np.testing.assert_allclose(fields, (*ned, *(0.0,) * 6, np.pi / 2 - sample.yaw, -sample.yaw_rate),
+                                       atol=1e-6, rtol=0)
+        print("MAVROS msg 84: position/yaw, position/yaw rate and zero velocity passed", flush=True)
     finally:
         node.destroy_publisher(publisher)
 
@@ -220,9 +267,18 @@ def check_force_init_stops(node, state_pub, reliable):
             cleanup.callback(node.destroy_subscription, sub)
             load = component_container(node, cleanup, "bootstrap_test")
             load("clover_core", "VpePublisherNode",
-                 {"force_init": True, "force_init_timeout": 0.5, "output_topic": topic})
+                 {"force_init": True, "force_init_timeout": 0.5, "output_topic": topic,
+                  "frame_id": "aruco_map_detected", "offset_frame_id": "aruco_map"})
+            aligned = []
+            registrations = []
+            link = node.create_subscription(TransformStamped, "/vpe_publisher/registration",
+                                            registrations.append, reliable)
+            cleanup.callback(node.destroy_subscription, link)
+            real = node.create_subscription(PoseStamped, "/vpe_publisher/aligned_vision", aligned.append, reliable)
+            cleanup.callback(node.destroy_subscription, real)
             spin_until(node, lambda: state_pub.get_subscription_count() > state_subscribers
-                       and sub.get_publisher_count(), "Bootstrap test endpoints did not match")
+                       and sub.get_publisher_count() and real.get_publisher_count(),
+                       "Bootstrap test endpoints did not match")
 
             def heartbeat(is_armed):
                 state = State(connected=True, armed=is_armed)
@@ -238,6 +294,8 @@ def check_force_init_stops(node, state_pub, reliable):
             heartbeat(False)
             spin_for(node, 0.25)
             assert len(seen) == count, "Bootstrap restarted after arming or its deadline"
+            assert not aligned, "Bootstrap was incorrectly counted as an ArUco observation"
+            assert not registrations, "Bootstrap registered a map without vision"
         spin_until(node, lambda: state_pub.get_subscription_count() == state_subscribers,
                    "Bootstrap test node did not leave the graph")
 
@@ -249,7 +307,15 @@ def check_vpe_anchor(node, state_pub, reliable):
     with ExitStack() as cleanup:
         load = component_container(node, cleanup, "anchor_test")
         load("clover_core", "VpePublisherNode", {
-            "offset_frame_id": "flight_test_aruco_map", "offset_timeout": 0.45, "output_topic": topic})
+            "frame_id": "aruco_map_detected", "offset_frame_id": "aruco_map",
+            "offset_timeout": 0.45, "output_topic": topic})
+        aligned = []
+        registrations = []
+        link = node.create_subscription(TransformStamped, "/vpe_publisher/registration",
+                                        registrations.append, reliable)
+        cleanup.callback(node.destroy_subscription, link)
+        real = node.create_subscription(PoseStamped, "/vpe_publisher/aligned_vision", aligned.append, reliable)
+        cleanup.callback(node.destroy_subscription, real)
         sub = node.create_subscription(PoseStamped, topic, estimates.append, reliable)
         cleanup.callback(node.destroy_subscription, sub)
         vision = node.create_publisher(PoseStamped, "/vpe_publisher/pose", reliable)
@@ -261,13 +327,13 @@ def check_vpe_anchor(node, state_pub, reliable):
                    and clock.get_subscription_count() and state_pub.get_subscription_count() > state_subscribers,
                    "VPE anchor test endpoints did not match")
 
-        def heartbeat(connected):
-            state = State(connected=connected, armed=True)
+        def heartbeat(connected, armed=True):
+            state = State(connected=connected, armed=armed)
             state.header.stamp = node.get_clock().now().to_msg()
             state_pub.publish(state)
             spin_for(node, 0.06)
 
-        def observe(anchor_x=None, stale=False):
+        def observe(anchor_x=None, stale=False, z=1.0):
             stamp = node.get_clock().now() - Duration(seconds=0.04)
             if anchor_x is not None:
                 for delta in ((-0.08,) if stale else (-0.015, 0.015)):
@@ -276,12 +342,13 @@ def check_vpe_anchor(node, state_pub, reliable):
                     anchor.header.stamp = (stamp + Duration(seconds=delta)).to_msg()
                     anchor.pose.position.x = anchor_x + delta
                     anchor.pose.position.y = 2.0
-                    anchor.pose.position.z = 1.0
+                    anchor.pose.position.z = z
                     anchor.pose.orientation.z = np.sin((0.4 + delta) / 2)
                     anchor.pose.orientation.w = np.cos((0.4 + delta) / 2)
                     local.publish(anchor)
                     spin_for(node, 0.02)
             board = PoseStamped()
+            board.header.frame_id = "base_link"
             board.header.stamp = stamp.to_msg()
             board.pose.position.x = 0.5
             board.pose.orientation.w = 1.0
@@ -294,6 +361,15 @@ def check_vpe_anchor(node, state_pub, reliable):
                 observe(anchor_x)
             spin_until(node, lambda: len(estimates) > count, "VPE did not align to a fresh anchor")
             assert len(estimates) == count + 1
+            spin_until(node, lambda: len(aligned) > count, "VPE omitted measured alignment")
+            assert aligned == estimates, "Unconfirmed pose entered the aligned vision channel"
+            spin_until(node, lambda: len(registrations) > count, "VPE omitted registration")
+            assert len(registrations) == count + 1
+            registration = registrations[-1]
+            assert registration.header == estimates[-1].header and registration.child_frame_id == "aruco_map"
+            offset = registration.transform.translation
+            np.testing.assert_allclose((offset.x, offset.y, offset.z),
+                                       (anchor_x + .5 * np.cos(.4), 2 + .5 * np.sin(.4), 1), atol=1e-6)
             pose = estimates[-1].pose
             np.testing.assert_allclose(
                 (pose.position.x, pose.position.y, pose.position.z, pose.orientation.z, pose.orientation.w),
@@ -330,6 +406,23 @@ def check_vpe_anchor(node, state_pub, reliable):
             observe()
         assert len(estimates) == 3, "VPE reused a pre-disconnect offset"
         reacquire(9.0)
+        # A disarmed height jump with uninterrupted vision must reacquire
+        # from measured poses even though the static map has not expired.
+        heartbeat(True, armed=False)
+        for z in (4.682596, 0.1):
+            count = len(registrations)
+            observe(9.0, z=z)
+            assert len(registrations) == count, "Accepted the old Z registration"
+            observe(9.0, z=z)
+            spin_until(node, lambda: len(registrations) > count, "No ground re-alignment")
+            assert abs(registrations[-1].transform.translation.z - z) < 1e-6
+            assert abs(estimates[-1].pose.position.z - z) < 1e-6
+        # A similar jump while armed cannot silently move the registration.
+        heartbeat(True)
+        count = len(registrations)
+        for _ in range(2):
+            observe(9.0, z=4.682596)
+        assert len(registrations) == count, "Re-registered through an in-flight Z reset"
 
 
 def check_retained_states(node, latched):
@@ -359,7 +452,7 @@ def check_retained_states(node, latched):
 
 def check_offboard_stop(node, state_pub, reliable):
     received = []
-    sub = node.create_subscription(PositionTarget, "/mavros/setpoint_raw/local", received.append, reliable)
+    sub = node.create_subscription(PositionTarget, "/mavros/setpoint_raw/local", received.append, 30)
     clock = node.create_publisher(Clock, "/clock", qos_profile_sensor_data)
     client = node.create_client(SetVelocity, "/set_velocity")
     assert client.wait_for_service(timeout_sec=5.0)
@@ -396,38 +489,88 @@ def check_offboard_stop(node, state_pub, reliable):
         received.clear()
     node.destroy_client(client)
 
+    # End the heartbeat-loss scenario before beginning a new simulated flight.
+    state_pub.publish(State(connected=True, armed=False, mode="POSCTL"))
+    spin_for(node, 0.1)
     targets = []
 
     def receive_tf(message):
         targets.extend(t for t in message.transforms if t.child_frame_id == "navigate_target")
 
     target_sub = node.create_subscription(TFMessage, "/tf", receive_tf, reliable)
+    active = []
+    active_sub = node.create_subscription(NavTarget, "/simple_offboard/target",
+                                          lambda goal: active.append(goal.active), reliable)
+    legacy = []
+    position_sub = node.create_subscription(PoseStamped, "/mavros/setpoint_position/local", legacy.append, reliable)
     position_client = node.create_client(SetPosition, "/set_position")
     assert position_client.wait_for_service(timeout_sec=5.0)
-    for stamp, x in ((1020, 1.0), (1020, 2.0), (1015, 3.0)):
-        publish_clock(stamp)
-        spin_for(node, 0.1)
-        state_pub.publish(State(connected=True, armed=True, mode="OFFBOARD"))
-        spin_for(node, 0.1)
+    height = HeightFixture(node, manual=True)
+    state = State(connected=True, armed=True, mode="OFFBOARD")
+
+    def advance(stamp):
+        state.header.stamp = stamp
+        clock.publish(Clock(clock=stamp))
+        spin_for(node, 0.01)
+        state_pub.publish(state)
+        height.send(stamp)
+        spin_for(node, 0.04)
+
+    def set_position(x):
         request = SetPosition.Request(x=x, y=0.0, z=1.0, yaw=0.0, frame_id="map")
         future = position_client.call_async(request)
         spin_until(node, future.done, "set_position did not respond")
-        assert future.result().success, future.result().message
-        spin_until(node, lambda: any(
-            target.header.stamp.sec == stamp and target.transform.translation.x == x
-            for target in targets), f"Goal x={x} was lost at ROS time {stamp}")
+        return future.result()
 
+    # Distinct goals may share a ROS stamp. Do not replay a sensor sample
+    # while the two requests are in progress.
+    for step in range(21):
+        advance(Time(nanoseconds=1_019_000_000_000 + step * 50_000_000).to_msg())
+    for x in (1.0, 2.0):
+        result = set_position(x)
+        assert result.success, result.message
+        spin_until(node, lambda: any(
+            target.header.stamp.sec == 1020 and target.transform.translation.x == x
+            for target in targets), f"Goal x={x} was lost at ROS time 1020")
+
+    spin_until(node, lambda: active and active[-1] and received and received[-1].position.x == 2.0,
+               "Second goal was not actively streamed before clock rollback")
+    assert all(is_position_yaw(p) and p.position.z == 1.0 and p.yaw == 0.0 for p in received), received
+    advance(Time(seconds=1015).to_msg())
+    spin_until(node, lambda: not active[-1], "Clock rollback did not invalidate the active goal", timeout=0.2)
+    spin_for(node, 0.05)
+    after = [p for p in received if p.header.stamp.sec == 1015]
+    assert len(after) <= 1, "Repeated commands after rollback"
+    for p in after:
+        assert p.coordinate_frame == PositionTarget.FRAME_LOCAL_NED and p.type_mask == ZERO_VELOCITY, p
+        assert (p.velocity.x, p.velocity.y, p.velocity.z) == (0.0, 0.0, 0.0), p
+    received.clear()
+    targets.clear()
+    for step in range(1, 10):
+        advance(Time(seconds=1015, nanoseconds=step * 50_000_000).to_msg())
+    result = set_position(3.0)
+    assert not result.success, "A fresh request bypassed the clock reset while still armed"
+    spin_for(node, 0.1)
+    assert not received and not targets and not active[-1], "Old navigation resumed after clock recovery"
+    assert not legacy, "Position command duplicated on a separate MAVROS queue"
+
+    height.close()
     node.destroy_client(position_client)
+    node.destroy_subscription(position_sub)
+    node.destroy_subscription(active_sub)
     node.destroy_subscription(target_sub)
     node.destroy_publisher(clock)
     node.destroy_subscription(sub)
 
 
 def main():
+    isolated_graph()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mavros", action="store_true", help="Check MAVROS with the image's GeographicLib datasets")
     parser.add_argument("--pose-cov", action="store_true", help="Exercise optional covariance output")
     args = parser.parse_args()
+    if args.mavros:
+        isolated()
     share = Path(get_package_share_directory("clover_bringup"))
     map_path = share / "maps/map.txt"
     rclpy.init(args=["--ros-args", "-p", "led_node:hardware_enabled:=false",
@@ -502,6 +645,8 @@ def main():
                     rclpy.spin_once(node, timeout_sec=0.1)
                 check_mavros_parameters(node)
                 check_mavros_flow(node, peer, reliable)
+                check_mavros_raw(node, peer, reliable)
+                verify_router(node, peer)
                 range_pub = node.create_publisher(Range, range_topic, qos_profile_sensor_data)
                 try:
                     spin_until(node, range_pub.get_subscription_count, "Rangefinder endpoint did not match MAVROS")
