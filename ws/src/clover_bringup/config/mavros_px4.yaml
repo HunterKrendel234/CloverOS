@@ -41,7 +41,7 @@
     mav_frame: LOCAL_NED
 /**/vision_pose:
   ros__parameters:
-    tf/listen: false  # PoseStamped or PoseWithCovarianceStamped to VISION_POSITION_ESTIMATE.
+    tf.listen: false  # PoseStamped or PoseWithCovarianceStamped to VISION_POSITION_ESTIMATE.
 /**/px4flow:
   ros__parameters:
     frame_id: px4flow

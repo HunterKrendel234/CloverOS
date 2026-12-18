@@ -76,7 +76,7 @@ vpe_publisher:
   publish_pose_cov: false
   local_frame: map
   child_frame: base_link
-  force_init: true
+  force_init: false
   force_init_timeout: 5.0
   force_init_duration: 5.0
 
@@ -119,7 +119,7 @@ camera_splitter:
   throttled_image_topic: /main_camera/image_raw_throttled
   output_width: 320
   output_height: 240
-  output_fps: 30.0
+  output_fps: 35.0
   throttled_fps: 5.0
   jpeg_quality: 85
 

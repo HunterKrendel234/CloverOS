@@ -129,7 +129,7 @@ def _launch_camera(context, *args, **kwargs):
         and bool(features.get("aruco_vpe", features.get("vpe_publisher", False)))
     )
     vpe = dict(config.get("vpe_publisher", {}) or {})
-    force_init = bool(vpe.get("force_init", vpe.get("publish_zero", True)))
+    force_init = bool(vpe.get("force_init", vpe.get("publish_zero", False)))
     vpe["force_init"] = force_init
     optical_flow_enabled = bool(features.get("optical_flow", True))
 

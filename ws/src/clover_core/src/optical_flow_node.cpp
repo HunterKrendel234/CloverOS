@@ -77,15 +77,20 @@ public:
       }
     });
     if (disable_on_vpe_) {
+      // Force-init publishes the default Pose (zero position, identity orientation).
       vpe_sub_ = create_subscription<geometry_msgs::msg::PoseStamped>(
         "/mavros/vision_pose/pose", qos,
         [this](geometry_msgs::msg::PoseStamped::ConstSharedPtr msg) {
-          last_vpe_stamp_ = rclcpp::Time(msg->header.stamp);
+          if (msg->pose != geometry_msgs::msg::Pose{}) {
+            last_vpe_stamp_ = rclcpp::Time(msg->header.stamp);
+          }
         });
       vpe_cov_sub_ = create_subscription<geometry_msgs::msg::PoseWithCovarianceStamped>(
         "/mavros/vision_pose/pose_cov", qos,
         [this](geometry_msgs::msg::PoseWithCovarianceStamped::ConstSharedPtr msg) {
-          last_vpe_stamp_ = rclcpp::Time(msg->header.stamp);
+          if (msg->pose.pose != geometry_msgs::msg::Pose{}) {
+            last_vpe_stamp_ = rclcpp::Time(msg->header.stamp);
+          }
         });
     }
     transform_listener_ = std::make_shared<tf2_ros::TransformListener>(tf_buffer_, this, true);
@@ -210,16 +215,19 @@ private:
     const auto mono = cv_bridge::toCvShare(message, "mono8");
     const auto image = roi_.empty() ? mono->image : mono->image(roi_);
     image.convertTo(current_, CV_32F);
+    if (hann_.size() != current_.size()) {
+      cv::createHanningWindow(hann_, current_.size(), CV_32F);
+    }
+    cv::multiply(current_, hann_, current_);
     const auto dt_ns = previous_stamp_ ? (stamp - *previous_stamp_).nanoseconds() : 0;
     if (dt_ns < 1000 || dt_ns > 100000000 || previous_.size() != current_.size()) {
-      cv::createHanningWindow(hann_, current_.size(), CV_32F);
       current_.copyTo(previous_);
       previous_stamp_ = stamp;
       return;
     }
 
     double response;
-    const auto shift = cv::phaseCorrelate(previous_, current_, hann_, &response);
+    const auto shift = cv::phaseCorrelate(previous_, current_, cv::noArray(), &response);
     geometry_msgs::msg::Vector3Stamped vector;
     vector.header = message->header;
     vector.vector.x = shift.x;
@@ -252,6 +260,9 @@ private:
           transform.rotation, prev);
         tf2::fromMsg(tf_buffer_.lookupTransform(camera, local_frame_id_, stamp,
           rclcpp::Duration::from_seconds(0.1)).transform.rotation, curr);
+        if (curr.dot(prev) < 0.0) {
+          curr *= -1.0;
+        }
         const auto diff = ((curr - prev) * prev.inverse()) * 2.0;
         vector.vector.x = -diff.x();
         vector.vector.y = -diff.y();

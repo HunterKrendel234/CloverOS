@@ -434,7 +434,7 @@ private:
           marker.pose.orientation = quaternion_from_rvec(rotation);
           if (!vertical.header.frame_id.empty()) {
             marker.pose.orientation = align_to_vertical(
-              marker.pose.orientation, vertical.transform.rotation, false, auto_flip_);
+              marker.pose.orientation, vertical.transform.rotation, flip_vertical_, auto_flip_);
           }
           if (send_tf_ && !map_ids_.contains(id) && sent.insert(id).second) {
             geometry_msgs::msg::TransformStamped transform;

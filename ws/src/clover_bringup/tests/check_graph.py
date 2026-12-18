@@ -412,7 +412,9 @@ def check_offboard(node, state_pub, reliable, latched):
 
     def set_mode(request, response):
         modes.append(request.custom_mode)
-        state.mode = request.custom_mode
+        # MAVROS can send the request before PX4 accepts OFFBOARD.
+        if len(modes) > 1:
+            state.mode = request.custom_mode
         heartbeat()
         response.mode_sent = True
         return response
@@ -450,7 +452,7 @@ def check_offboard(node, state_pub, reliable, latched):
     future = navigate.call_async(Navigate.Request(frame_id="body", x=np.nan, y=np.nan, z=1.0,
                                                  yaw=np.nan, speed=0.5, auto_arm=True))
     spin_until(node, lambda: arms or future.done(), "No arming request")
-    assert arms == [True] and modes == ["OFFBOARD"], (arms, modes, future.result() if future.done() else None)
+    assert arms == [True] and modes == ["OFFBOARD"] * 2, (arms, modes, future.result() if future.done() else None)
     query = telemetry.call_async(GetTelemetry.Request(frame_id="base_link"))
     spin_until(node, query.done, "Telemetry stalled during arming", timeout=1.0)
     assert query.result().mode == "OFFBOARD" and not query.result().armed
@@ -464,6 +466,13 @@ def check_offboard(node, state_pub, reliable, latched):
     heartbeat()
     spin_until(node, lambda: abs(received[-1].pose.position.z - 0.5) < 0.001, "Wrong navigation speed")
 
+    state.mode = "POSCTL"
+    heartbeat()
+    spin_for(node, 0.1)
+    count = len(received)
+    spin_for(node, 0.2)
+    assert len(received) == count, "auto_release did not stop setpoints on OFFBOARD exit"
+    state.mode = "OFFBOARD"
 
     targets = []
 
@@ -505,6 +514,8 @@ def main():
     parser.add_argument("--pose-cov", action="store_true", help="Exercise optional covariance output")
     args = parser.parse_args()
     share = Path(get_package_share_directory("clover_bringup"))
+    defaults = yaml.safe_load((share / "config/clover.yaml").read_text(encoding="utf-8"))
+    assert defaults["vpe_publisher"]["force_init"] is False
     map_path = share / "maps/map.txt"
     rclpy.init()
     node = rclpy.create_node("clover_graph_test")
@@ -519,7 +530,7 @@ def main():
         ["aruco_pose", "aruco_pose::ArucoMapNode", "-p", f"map:={map_path}",
          "-e", "use_intra_process_comms:=true"],
         ["clover_core", "clover_core::OpticalFlowNode", "-p", "calc_flow_gyro:=true",
-         "-p", "disable_on_vpe:=false"],
+         "-p", "disable_on_vpe:=true"],
         ["clover_core", "clover_core::VpePublisherNode",
          "-p", f"output_topic:={vision_pose}", "-p", f"output_cov_topic:={vision_cov}"],
     ]
@@ -542,13 +553,12 @@ def main():
                 peer.bind(("127.0.0.1", 0))
                 peer_port = peer.getsockname()[1]
                 config = Path(cleanup.enter_context(TemporaryDirectory())) / "graph.yaml"
-                mavros = yaml.safe_load((share / "config/clover.yaml").read_text(encoding="utf-8"))["mavros"]
+                mavros = defaults["mavros"]
                 mavros["fcu_url"] = f"udp://127.0.0.1:14550@127.0.0.1:{peer_port}"
                 config.write_text(yaml.safe_dump({
                     "features": {"camera": False, "mavros": True, "web": True, "aruco_vpe": False},
                     "mavros": mavros,
                     "rangefinder": {"topic": range_topic},
-                    "vpe_publisher": {"force_init": False},
                 }), encoding="utf-8")
                 commands.append(["ros2", "launch", "clover_bringup", "clover.launch.py",
                                  f"config_file:={config}"])

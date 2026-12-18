@@ -167,10 +167,11 @@ private:
   void split(const Image::ConstSharedPtr & msg, const Info & info)
   {
     const double stamp = rclcpp::Time(msg->header.stamp).seconds();
-    if ((throttled_publisher_->get_subscription_count() > 0 ||
-      compressed_throttled_publisher_->get_subscription_count() > 0) &&
-      due(next_hd_, stamp, throttled_fps_))
-    {
+    const bool raw = throttled_publisher_->get_subscription_count() +
+      throttled_publisher_->get_intra_process_subscription_count() > 0;
+    const bool jpeg = compressed_throttled_publisher_->get_subscription_count() +
+      compressed_throttled_publisher_->get_intra_process_subscription_count() > 0;
+    if ((raw || jpeg) && due(next_hd_, stamp, throttled_fps_)) {
       std::lock_guard<std::mutex> lock(hd_mutex_);
       pending_hd_ = msg;
       hd_timer_->reset();
@@ -184,11 +185,15 @@ private:
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "Invalid or mismatched camera calibration");
       return;
     }
-    if (camera_info_publisher_->get_subscription_count() > 0) {
+    if (camera_info_publisher_->get_subscription_count() +
+      camera_info_publisher_->get_intra_process_subscription_count() > 0)
+    {
       camera_info_publisher_->publish(scaled_camera_info(info, msg->header,
         static_cast<double>(output_width_) / info.width, static_cast<double>(output_height_) / info.height));
     }
-    if (image_publisher_->get_subscription_count() == 0) {
+    if (image_publisher_->get_subscription_count() +
+      image_publisher_->get_intra_process_subscription_count() == 0)
+    {
       return;
     }
     const auto src = pixels(msg);
@@ -233,8 +238,10 @@ private:
       hd_timer_->cancel();
       msg = std::move(pending_hd_);
     }
-    const bool raw = throttled_publisher_->get_subscription_count() > 0;
-    const bool jpeg = compressed_throttled_publisher_->get_subscription_count() > 0;
+    const bool raw = throttled_publisher_->get_subscription_count() +
+      throttled_publisher_->get_intra_process_subscription_count() > 0;
+    const bool jpeg = compressed_throttled_publisher_->get_subscription_count() +
+      compressed_throttled_publisher_->get_intra_process_subscription_count() > 0;
     if (!msg || (!raw && !jpeg)) {
       return;
     }
@@ -247,7 +254,7 @@ private:
         cv::cvtColor(frame, dst, yuyv(*msg) ? cv::COLOR_YUV2BGR_YUY2 : cv::COLOR_RGB2BGR);
         frame = dst;
       }
-      if (jpeg && compressed_throttled_publisher_->get_subscription_count() > 0) {
+      if (jpeg) {
         auto compressed = std::make_unique<sensor_msgs::msg::CompressedImage>();
         compressed->header = msg->header;
         compressed->format = "jpeg";
@@ -255,7 +262,7 @@ private:
           compressed_throttled_publisher_->publish(std::move(compressed));
         }
       }
-      if (raw && throttled_publisher_->get_subscription_count() > 0) {
+      if (raw) {
         if (output) {
           throttled_publisher_->publish(std::move(output));
         } else {
@@ -278,7 +285,6 @@ private:
   rclcpp::Publisher<Image>::SharedPtr image_publisher_, throttled_publisher_;
   rclcpp::Publisher<sensor_msgs::msg::CameraInfo>::SharedPtr camera_info_publisher_;
   rclcpp::Publisher<sensor_msgs::msg::CompressedImage>::SharedPtr compressed_throttled_publisher_;
-  rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr camera_info_subscription_;
   message_filters::Subscriber<Image> images_;
   message_filters::Subscriber<Info> infos_;
   message_filters::TimeSynchronizer<Image, Info> sync_{images_, infos_, 2};

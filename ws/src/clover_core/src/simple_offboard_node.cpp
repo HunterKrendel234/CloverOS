@@ -103,7 +103,7 @@ public:
     terrain_frame_mode_ = declare_parameter<std::string>("terrain_frame_mode", "altitude");
     range_topic_ = declare_parameter<std::string>("range_topic", "/rangefinder/range");
     default_speed_ = declare_parameter<float>("default_speed", 0.5F);
-    declare_parameter<bool>("auto_release", true);
+    auto_release_ = declare_parameter<bool>("auto_release", true);
     land_only_in_offboard_ = declare_parameter<bool>("land_only_in_offboard", true);
     nav_from_sp_ = declare_parameter<bool>("nav_from_sp", true);
     check_kill_switch_ = declare_parameter<bool>("check_kill_switch", true);
@@ -326,13 +326,18 @@ private:
 
   void handle_state(const mavros_msgs::msg::State & state)
   {
-    bool disarmed;
+    std::lock_guard<std::mutex> control_lock(control_mutex_);
+    bool disarmed, left_offboard;
     {
       std::lock_guard<std::mutex> lock(telemetry_mutex_);
       disarmed = state_.armed && !state.armed;
+      left_offboard = state_.mode == "OFFBOARD" && state.mode != "OFFBOARD";
       state_ = state;
     }
-    std::lock_guard<std::mutex> lock(control_mutex_);
+    if (auto_release_ && !wait_armed_ && (left_offboard || disarmed)) {
+      stop_setpoints();
+      return;
+    }
     if (state.mode != "OFFBOARD") {
       nav_from_sp_flag_ = false;
     }
@@ -375,8 +380,7 @@ private:
         local_frame_, body_frame_, rclcpp::Time(stamp), rclcpp::Duration::from_seconds(0.1));
       transform.child_frame_id = terrain_frame_;
       transform.transform.translation.z -= distance_m;
-      std::lock_guard<std::mutex> lock(static_mutex_);
-      static_broadcaster_->sendTransform(transform);
+      transform_broadcaster_->sendTransform(transform);
     } catch (const tf2::TransformException & error) {
       RCLCPP_DEBUG(get_logger(), "Terrain transform unavailable: %s", error.what());
     }
@@ -565,9 +569,19 @@ private:
   {
     if (state_snapshot().mode != "OFFBOARD") {
       const auto start = now();
-      set_mode("OFFBOARD");
-      wait_for_state([](const auto & state) {return state.mode == "OFFBOARD";},
-        start, offboard_timeout_, "OFFBOARD timed out");
+      // Let PX4 receive several setpoints before the first mode request.
+      auto next_request = std::chrono::steady_clock::now() + 200ms;
+      wait_for_state([&](const auto & state) {
+          if (state.mode == "OFFBOARD") {
+            return true;
+          }
+          const auto current = std::chrono::steady_clock::now();
+          if (current >= next_request && now() - start < offboard_timeout_) {
+            set_mode("OFFBOARD");
+            next_request = current + 300ms;
+          }
+          return false;
+        }, start, offboard_timeout_, "OFFBOARD timed out");
     }
     if (!state_snapshot().armed) {
       const auto start = now();
@@ -629,8 +643,11 @@ private:
     target_tf_.transform.translation.y = single ? setpoint_position_.point.y : point.y;
     target_tf_.transform.translation.z = single ? setpoint_altitude_.point.z : point.z;
     target_tf_.transform.rotation = tf2::toMsg(q);
-    std::lock_guard<std::mutex> lock(static_mutex_);
-    static_broadcaster_->sendTransform(target_tf_);
+    if (single) {
+      static_broadcaster_->sendTransform(target_tf_);
+    } else {
+      transform_broadcaster_->sendTransform(target_tf_);
+    }
   }
 
   static bool is_position_control(SetpointType type)
@@ -1108,7 +1125,13 @@ private:
       publish_state();
       if (auto_arm) {
         lock.unlock();
-        offboard_and_arm();
+        try {
+          offboard_and_arm();
+        } catch (...) {
+          lock.lock();
+          stop_setpoints();
+          throw;
+        }
         lock.lock();
         wait_armed_ = false;
       } else if (state.mode != "OFFBOARD" || !state.armed) {
@@ -1214,9 +1237,9 @@ private:
       request.thrust, NAN, "", request.auto_arm, response);
   }
 
+  // Caller holds control_mutex_.
   void stop_setpoints()
   {
-    std::lock_guard<std::mutex> lock(control_mutex_);
     setpoint_timer_->cancel();
     setpoint_type_ = NONE;
     nav_from_sp_flag_ = false;
@@ -1242,6 +1265,7 @@ private:
       const auto start = now();
       wait_for_state([](const auto & value) {return value.mode == "AUTO.LAND";}, start,
         land_timeout_, "Land request timed out");
+      std::lock_guard<std::mutex> lock(control_mutex_);
       stop_setpoints();
       response.success = true;
     } catch (const std::exception & error) {
@@ -1253,6 +1277,7 @@ private:
   void release(
     const std_srvs::srv::Trigger::Request &, std_srvs::srv::Trigger::Response & response)
   {
+    std::lock_guard<std::mutex> lock(control_mutex_);
     stop_setpoints();
     response.success = true;
   }
@@ -1266,7 +1291,7 @@ private:
   rclcpp::Duration telemetry_transform_timeout_{0, 0}, offboard_timeout_{0, 0};
   rclcpp::Duration land_timeout_{0, 0}, arming_timeout_{0, 0};
   float default_speed_;
-  bool land_only_in_offboard_, nav_from_sp_, check_kill_switch_;
+  bool auto_release_, land_only_in_offboard_, nav_from_sp_, check_kill_switch_;
   mutable std::mutex telemetry_mutex_;
   std::mutex control_mutex_;
   mavros_msgs::msg::State state_;
@@ -1280,7 +1305,6 @@ private:
   std::shared_ptr<tf2_ros::TransformListener> transform_listener_;
   std::shared_ptr<tf2_ros::TransformBroadcaster> transform_broadcaster_;
   std::shared_ptr<tf2_ros::StaticTransformBroadcaster> static_broadcaster_;
-  std::mutex static_mutex_;
   TransformStamped body_tf_, target_tf_, setpoint_tf_;
   PointStamped setpoint_position_, setpoint_altitude_;
   Vector3Stamped setpoint_velocity_, setpoint_velocity_local_;
