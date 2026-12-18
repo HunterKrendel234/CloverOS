@@ -158,6 +158,33 @@ class AttitudeTests(unittest.TestCase):
         self.assertFalse(snap["calibration"]["armed"])
         self.assertEqual(snap["calibration"]["state"], "idle")
 
+    def test_raw_calibration_reuses_fcu_and_led_without_tf(self) -> None:
+        topics = [sub.topic_name for sub in self.node.subscriptions]
+        self.assertIn("/mavros/state", topics)
+        self.assertIn("/led/state", topics)
+        self.node.set_view_topics(object(), frozenset({"pose", "imu"}))
+        self.node._sync_subscriptions()
+        led = {"effect": "fill", "r": 30, "g": 180, "b": 70, "active": True}
+        self.node._on_led(SimpleNamespace(**led))
+        self.node._on_fcu_state(SimpleNamespace(connected=True, armed=True))
+        self.publish_imu_attitude()
+
+        def calibration():
+            return self.node.pose_snapshot(aruco_map_enabled=True, raw=True, attitude_only=True)
+
+        sample = calibration()
+        self.assertEqual(set(sample), {"sample_time", "pose", "imu", "armed", "led"})
+        self.assertTrue(sample["armed"])
+        self.assertEqual(sample["led"], led)
+        full = self.node.pose_snapshot(aruco_map_enabled=True, raw=True)
+        self.assertEqual({key: full[key] for key in sample}, sample)
+        self.now += 3.1
+        self.assertFalse(calibration()["armed"], "Stale FCU data must stop the motors")
+        self.assertCountEqual(
+            [sub.topic_name for sub in self.node.subscriptions],
+            [*topics, "/mavros/local_position/pose", "/mavros/imu/data"],
+        )
+
     def test_imu_takes_precedence_and_stale_range_falls_back_to_pose_z(self) -> None:
         pose = PoseStamped()
         pose.pose.position.x = 20.0
@@ -531,12 +558,24 @@ class CalibrationApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.node.view_clients)
 
     async def test_pose_websocket_requests_topics_for_its_view(self) -> None:
-        self.node.pose_snapshot = lambda **kwargs: {}
+        led = {"effect": "fill", "r": 0, "g": 255, "b": 64, "active": True}
+
+        def pose_snapshot(*, aruco_map_enabled, raw, attitude_only):
+            self.assertTrue(raw)
+            sample = {"armed": True, "led": led}
+            if not attitude_only:
+                sample["tf"] = []
+            return sample
+
+        self.node.pose_snapshot = pose_snapshot
         async with self.client.ws_connect("/api/ws/3d?raw=1&view=calibration") as calibration:
-            await calibration.receive_json(timeout=2.0)
+            sample = await calibration.receive_json(timeout=2.0)
+            self.assertTrue(sample["armed"])
+            self.assertEqual(sample["led"], led)
+            self.assertNotIn("tf", sample)
             self.assertEqual(list(self.node.view_clients.values()), [frozenset({"pose", "imu"})])
             async with self.client.ws_connect("/api/ws/3d?raw=1&view=visualization") as visualization:
-                await visualization.receive_json(timeout=2.0)
+                self.assertIn("tf", await visualization.receive_json(timeout=2.0))
                 self.assertEqual(set().union(*self.node.view_clients.values()), {"pose", "imu", "velocity", "tf"})
         self.assertFalse(self.node.view_clients)
 
