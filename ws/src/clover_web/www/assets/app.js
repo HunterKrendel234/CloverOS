@@ -887,27 +887,17 @@ ${JSON.stringify(data.message, null, 2)}` : `${data.type}
     return { group, halo };
   }
 
-  function computeFallbackBounds(markers) {
-    let minX = 0, maxX = 0, minY = 0, maxY = 0;
-    for (const marker of markers || []) {
-      const half = Number(marker.length || 0) / 2;
-      const cosY = Math.cos(Number(marker.yaw || 0));
-      const sinY = Math.sin(Number(marker.yaw || 0));
-      for (const [dx, dy] of [[-half, half], [half, half], [half, -half], [-half, -half]]) {
-        const wx = Number(marker.x || 0) + dx * cosY - dy * sinY;
-        const wy = Number(marker.y || 0) + dx * sinY + dy * cosY;
-        minX = Math.min(minX, wx);
-        maxX = Math.max(maxX, wx);
-        minY = Math.min(minY, wy);
-        maxY = Math.max(maxY, wy);
-      }
-    }
-    const maxSpan = Math.max(maxX - minX, maxY - minY, 0.1);
-    const scale = (2000 - 200) / maxSpan;
+  function computeFallbackBounds({ min, max }, parameters = {}) {
+    const { image_width: width = 2000, image_height: height = 2000, image_margin: margin = 200 } = parameters;
+    const scale = Math.min(
+      (width - 2 * margin) / Math.max(max.x - min.x, 1e-6),
+      (height - 2 * margin) / Math.max(max.y - min.y, 1e-6),
+    );
     return {
-      center_x: (minX + maxX) / 2,
-      center_y: (minY + maxY) / 2,
-      world_size: 2000 / scale,
+      center_x: (min.x + max.x) / 2,
+      center_y: (min.y + max.y) / 2,
+      world_width: width / scale,
+      world_height: height / scale,
     };
   }
 
@@ -928,7 +918,7 @@ ${JSON.stringify(data.message, null, 2)}` : `${data.type}
   function loadFloorMapTexture(revision) {
     if (!revision || !state.three || !state.mapBounds || state.mapTextureRevision === revision ||
         state.mapTextureRequest?.revision === revision) return;
-    // The retained 2D image is a yaw-only floor projection.
+    // Only use the top-down projection as a texture for flat floor maps.
     if (state.mapMarkers.some(({ z, roll, pitch }) => Math.abs(z) + Math.abs(roll) + Math.abs(pitch) > 1e-5)) return;
     const { floorMapGroup, renderer } = state.three;
     const request = { revision };
@@ -945,7 +935,7 @@ ${JSON.stringify(data.message, null, 2)}` : `${data.type}
         texture.encoding = THREE.sRGBEncoding;
         texture.anisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy());
         clearFloorMapTexture();
-        const { center_x, center_y, world_size } = state.mapBounds;
+        const { center_x, center_y, world_width, world_height } = state.mapBounds;
         const material = new THREE.MeshBasicMaterial({
           map: texture,
           transparent: true,
@@ -955,7 +945,7 @@ ${JSON.stringify(data.message, null, 2)}` : `${data.type}
           polygonOffsetFactor: 1,
           polygonOffsetUnits: 1,
         });
-        const plane = new THREE.Mesh(new THREE.PlaneGeometry(world_size, world_size), material);
+        const plane = new THREE.Mesh(new THREE.PlaneGeometry(world_width, world_height), material);
         plane.position.set(center_x, center_y, -0.004);
         plane.renderOrder = 1;
         floorMapGroup.add(plane);
@@ -1149,8 +1139,8 @@ ${JSON.stringify(data.message, null, 2)}` : `${data.type}
   function frameSceneCamera(mode) {
     const { controls, camera } = state.three;
     if (mode === "aruco" && state.mapBounds) {
-      const { center_x, center_y, world_size } = state.mapBounds;
-      const dist = Math.max(2.6, world_size * 1.45);
+      const { center_x, center_y, world_width, world_height } = state.mapBounds;
+      const dist = Math.max(2.6, Math.max(world_width, world_height) * 1.45);
       controls.target.set(center_x, 0.2, -center_y);
       camera.position.set(center_x + dist * 0.75, dist * 0.85, -center_y + dist * 0.95);
     } else {
@@ -1176,7 +1166,8 @@ ${JSON.stringify(data.message, null, 2)}` : `${data.type}
 
   function renderMap3d(map) {
     const markers = map.enabled ? (map.markers || []) : [];
-    const signature = JSON.stringify([map.enabled, map.filename, markers]);
+    const signature = JSON.stringify([map.enabled, map.filename, map.image_bounds, map.parameters, markers]);
+    state.markerFrame = map.markers_parent_frame || map.parameters?.markers_parent_frame || map.frame_id || "aruco_map";
     const revision = state.status?.aruco_map?.image_revision;
     if (!map.enabled || !markers.length) clearFloorMapTexture();
     if (!state.three) return;
@@ -1201,8 +1192,8 @@ ${JSON.stringify(data.message, null, 2)}` : `${data.type}
       });
     }
     state.mapMarkers = markers;
-    state.markerFrame = map.markers_parent_frame || map.frame_id || "aruco_map";
-    state.mapBounds = markers.length ? (map.image_bounds || computeFallbackBounds(markers)) : null;
+    const bounds = markers.length ? map.image_bounds : null;
+    const fallback = markers.length && !bounds ? new THREE.Box3() : null;
 
     for (const marker of state.mapMarkers) {
       const group = new THREE.Group();
@@ -1211,6 +1202,11 @@ ${JSON.stringify(data.message, null, 2)}` : `${data.type}
       else group.rotation.set(marker.roll, marker.pitch, marker.yaw, "ZYX");
       const half = marker.length / 2;
       const corners = [[-half, -half, 0], [half, -half, 0], [half, half, 0], [-half, half, 0], [-half, -half, 0]];
+      if (fallback) {
+        for (const corner of corners) {
+          fallback.expandByPoint(new THREE.Vector3(...corner).applyQuaternion(group.quaternion).add(group.position));
+        }
+      }
       const square = line(corners, 0x71717a, false, 0.72);
       group.add(square);
       group.userData.markerId = marker.id;
@@ -1222,6 +1218,12 @@ ${JSON.stringify(data.message, null, 2)}` : `${data.type}
       markerGroup.add(group);
     }
 
+    state.mapBounds = bounds && {
+      ...bounds,
+      world_width: bounds.world_width ?? bounds.world_size,
+      world_height: bounds.world_height ?? bounds.world_size,
+    };
+    if (fallback) state.mapBounds = computeFallbackBounds(fallback, map.parameters);
     if (state.mapBounds && firstBounds && state.three.mode === "aruco") frameSceneCamera("aruco");
     loadFloorMapTexture(revision);
   }

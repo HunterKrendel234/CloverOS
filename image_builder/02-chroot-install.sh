@@ -74,6 +74,27 @@ log 'Updating target apt indexes without translation catalogs, then installing R
 chroot "$target" /usr/bin/env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Languages=none update
 chroot "$target" /usr/bin/env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${apt_packages[@]}"
 
+log 'Building pigpio v79 for GPIO and servo scripts.'
+chroot "$target" /bin/bash -s <<'PIGPIO'
+set -Eeuo pipefail
+build_dir=$(mktemp -d)
+trap 'rm -rf -- "$build_dir"' EXIT
+git clone --quiet --depth 1 --branch v79 https://github.com/joan2937/pigpio.git "$build_dir"
+cd "$build_dir"
+test "$(git rev-parse HEAD)" = c33738a320a3e28824af7807edafda440952c05d
+
+# Upstream's install target invokes distutils. Install the native targets and Python module directly.
+make -j2 lib pigpiod pigs
+install -D -m 0755 -t /usr/local/bin pigpiod pigs
+for lib in libpigpio.so libpigpiod_if.so libpigpiod_if2.so; do
+    install -D -m 0755 "$lib.1" "/usr/local/lib/$lib.1"
+    ln -sfn "$lib.1" "/usr/local/lib/$lib"
+done
+install -D -m 0644 pigpio.py /usr/lib/python3/dist-packages/pigpio.py
+ldconfig
+test "$(/usr/local/bin/pigpiod -v)" = 79
+PIGPIO
+
 install_rmw_backport() (
     local builder="$REPO_ROOT/tools/rmw-cyclonedds-backport"
     local artifacts="$WORK_DIR/rmw-cyclonedds-backport"

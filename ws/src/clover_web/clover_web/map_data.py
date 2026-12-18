@@ -6,9 +6,9 @@ from dataclasses import dataclass
 import html
 import math
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
-from .transforms import Quaternion, quaternion_normalize, quaternion_to_euler
+from .transforms import Quaternion, quaternion_normalize, quaternion_rotate, quaternion_to_euler
 
 
 @dataclass(frozen=True)
@@ -98,39 +98,51 @@ def markers_from_ros_msg(marker_array: Any) -> list[Marker]:
     return markers
 
 
+def _map_corners(markers: list[Marker]) -> Iterator[tuple[float, float]]:
+    """Project the same transformed marker corners as ArucoMapNode::read_markers()."""
+    for marker in markers:
+        half = marker.length / 2.0
+        if marker.quaternion is not None:
+            xx, yx, _ = quaternion_rotate(marker.quaternion, (1.0, 0.0, 0.0))
+            xy, yy, _ = quaternion_rotate(marker.quaternion, (0.0, 1.0, 0.0))
+        else:
+            # XY components of the marker's local axes after roll, pitch and yaw.
+            cy, sy = math.cos(marker.yaw), math.sin(marker.yaw)
+            cp, sp = math.cos(marker.pitch), math.sin(marker.pitch)
+            cr, sr = math.cos(marker.roll), math.sin(marker.roll)
+            xx, yx = cy * cp, sy * cp
+            xy, yy = cy * sp * sr - sy * cr, sy * sp * sr + cy * cr
+        for dx, dy in ((-half, half), (half, half), (half, -half), (-half, -half)):
+            yield marker.x + dx * xx + dy * xy, marker.y + dx * yx + dy * yy
+
+
 def compute_map_image_bounds(
     markers: list[Marker],
     *,
-    size: int = 2000,
-    margin: int = 100,
-) -> dict[str, float]:
-    """Compute world-space center and square extent matching ArucoMapNode::publish_map_image()."""
-    min_x = 0.0
-    max_x = 0.0
-    min_y = 0.0
-    max_y = 0.0
-    for marker in markers:
-        half = marker.length / 2.0
-        cos_y = math.cos(marker.yaw)
-        sin_y = math.sin(marker.yaw)
-        for dx, dy in ((-half, half), (half, half), (half, -half), (-half, -half)):
-            wx = marker.x + dx * cos_y - dy * sin_y
-            wy = marker.y + dx * sin_y + dy * cos_y
-            min_x = min(min_x, wx)
-            max_x = max(max_x, wx)
-            min_y = min(min_y, wy)
-            max_y = max(max_y, wy)
-    span_x = max_x - min_x
-    span_y = max_y - min_y
-    max_span = max(span_x, span_y, 0.1)
-    scale = (size - 2 * margin) / max_span
-    world_size = size / scale
-    center_x = (min_x + max_x) / 2.0
-    center_y = (min_y + max_y) / 2.0
+    width: int = 2000,
+    height: int = 2000,
+    margin: int = 200,
+) -> dict[str, float] | None:
+    """Compute the world-space extent of ArucoMapNode::publish_map_image()."""
+    if margin < 0 or min(width, height) <= 2 * margin:
+        raise ValueError("Invalid ArUco map image dimensions")
+    if not markers:
+        return None
+    corners = _map_corners(markers)
+    min_x, min_y = max_x, max_y = next(corners)
+    for x, y in corners:
+        min_x, max_x = min(min_x, x), max(max_x, x)
+        min_y, max_y = min(min_y, y), max(max_y, y)
+    scale = min(
+        (width - 2 * margin) / max(max_x - min_x, 1e-6),
+        (height - 2 * margin) / max(max_y - min_y, 1e-6),
+    )
     return {
-        "center_x": center_x,
-        "center_y": center_y,
-        "world_size": world_size,
+        "center_x": (min_x + max_x) / 2.0,
+        "center_y": (min_y + max_y) / 2.0,
+        "world_width": width / scale,
+        "world_height": height / scale,
+        "world_size": width / scale,
         "min_x": min_x,
         "max_x": max_x,
         "min_y": min_y,
@@ -147,7 +159,13 @@ def apply_live_markers(map_info: dict[str, Any], live_markers: list[Marker] | No
     updated["marker_count"] = len(live_markers)
     updated["marker_size_m"] = float(sizes[0]) if sizes else float(updated.get("marker_size_m", 0.0))
     updated["marker_sizes_m"] = sizes
-    updated["image_bounds"] = compute_map_image_bounds(live_markers) if live_markers else None
+    parameters = map_info.get("parameters", {})
+    updated["image_bounds"] = compute_map_image_bounds(
+        live_markers,
+        width=parameters.get("image_width", 2000),
+        height=parameters.get("image_height", 2000),
+        margin=parameters.get("image_margin", 200),
+    )
     updated["markers"] = [marker.to_dict() for marker in live_markers]
     return updated
 
@@ -173,6 +191,7 @@ def load_map_info(config: dict[str, Any], maps_dir: Path) -> dict[str, Any]:
     path = resolve_map_path(config, maps_dir)
     aruco_common = config.get("aruco", {}) or {}
     map_settings = config.get("aruco_map", {}) or {}
+    frame_id = str(map_settings.get("frame_id", "aruco_map"))
     detect_settings = config.get("aruco_detect", {}) or {}
     dictionary = int(
         aruco_common.get("dictionary", map_settings.get("dictionary", detect_settings.get("dictionary", 2)))
@@ -183,26 +202,29 @@ def load_map_info(config: dict[str, Any], maps_dir: Path) -> dict[str, Any]:
         ("camera", True), ("aruco", False), ("aruco_map", False),
     ))
     markers = load_map_file(path) if enabled and path.is_file() else []
-    sizes = sorted({round(marker.length, 6) for marker in markers})
-    return {
+    info = {
         "enabled": enabled,
         "filename": path.name,
-        "frame_id": str(map_settings.get("frame_id", "aruco_map")),
+        "frame_id": frame_id,
         "dictionary": dictionary,
-        "marker_size_m": float(sizes[0] if sizes else default_length),
-        "marker_sizes_m": sizes,
-        "marker_count": len(markers),
-        "image_bounds": compute_map_image_bounds(markers) if markers else None,
+        "marker_size_m": default_length,
         "parameters": {
             "dictionary": dictionary,
-            "markers_parent_frame": str(map_settings.get("markers_parent_frame", "aruco_map")),
+            "image_width": int(map_settings.get("image_width", 2000)),
+            "image_height": int(map_settings.get("image_height", 2000)),
+            "image_margin": int(map_settings.get("image_margin", 200)),
+            "markers_parent_frame": str(
+                map_settings.get("markers_parent_frame")
+                or (map_settings.get("markers") or {}).get("frame_id")
+                or frame_id
+            ),
             "flip_vertical": bool(map_settings.get("flip_vertical", False)),
             "auto_flip": bool(map_settings.get("auto_flip", False)),
             "estimate_poses": bool(detect_settings.get("estimate_poses", True)),
             "send_tf": bool(detect_settings.get("send_tf", True)),
         },
-        "markers": [marker.to_dict() for marker in markers],
     }
+    return apply_live_markers(info, markers)
 
 
 def render_map_svg(map_info: dict[str, Any], width: int = 720, height: int = 440) -> str:

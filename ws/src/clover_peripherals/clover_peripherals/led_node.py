@@ -30,7 +30,9 @@ MODE_COLORS: dict[str, Color] = {
     "POSCTL": (50, 100, 220),
     "OFFBOARD": (220, 20, 250),
 }
-OPTIONAL_MODES = ("AUTO.LAND", "AUTO.RTL", "AUTO.MISSION", "RATTITUDE")
+AUTO_RETURN_MODES = ("AUTO.LAND", "AUTO.RTL", "AUTO.MISSION")
+OPTIONAL_MODES = (*AUTO_RETURN_MODES, "RATTITUDE")
+AUTO_MODES = {"OFFBOARD", *AUTO_RETURN_MODES}
 EFFECTS = {
     "fill",
     "blink",
@@ -104,6 +106,7 @@ class LedNode(Node):
         self._fade_from: list[Color] = list(self._pixels)
         self._flash_restore: tuple[str, Color, list[Color], bool, float] | None = None
         self._effect_complete = False
+        self._user_effect_active = False
         self._last_state: tuple[str, int, int, int, bool] | None = None
         self._state_publisher = self.create_publisher(
             LedState,
@@ -137,6 +140,7 @@ class LedNode(Node):
                 raise ValueError("Battery notification needs a positive voltage threshold and cell count")
             self._connected = self._armed = self._rc_active = self._low_battery = False
             self._mode = ""
+            self._pre_auto_mode: str = ""
             self._rc_received_at: float | None = None
             self._next_error_flash = 0.0
             self._flight_effect = (self._effect, self._color)
@@ -192,12 +196,25 @@ class LedNode(Node):
         self._connected = message.connected
         self._armed = message.armed
         mode = message.mode.strip().upper()
+        if previous_mode and previous_mode not in AUTO_MODES:
+            self._pre_auto_mode = previous_mode
         self._mode = f"AUTO.{mode}" if mode in {"LAND", "RTL", "MISSION"} else mode
         if self._connected and not was_connected:
-            self._notify_flight_mode(self._rc_active and self._mode in self._mode_colors)
+            if not self._user_effect_active:
+                self._notify_flight_mode(self._rc_active and self._mode in self._mode_colors)
         elif self._connected and self._mode != previous_mode:
+            if self._user_effect_active:
+                # On disarm PX4 can return to the unchanged RC switch position.
+                if self._mode in AUTO_MODES or (
+                    not self._armed
+                    and previous_mode in AUTO_RETURN_MODES
+                    and self._mode == self._pre_auto_mode
+                ):
+                    return
+                self._user_effect_active = False
             self._notify_flight_mode(True)
         elif was_connected and not self._connected:
+            self._user_effect_active = False
             self._rc_received_at = None
             self._rc_active = self._low_battery = False
             self._rc_timer.cancel()
@@ -223,6 +240,8 @@ class LedNode(Node):
         if active == self._rc_active:
             return
         self._rc_active = active
+        if self._user_effect_active:
+            return
         if self._connected and (active or (not self._armed and self._mode != "OFFBOARD")):
             self._notify_flight_mode(active)
 
@@ -288,6 +307,7 @@ class LedNode(Node):
                 "Unknown effect. Available effects: " + ", ".join(sorted(EFFECTS))
             )
             return response
+        self._user_effect_active = True
         changed = self._apply_effect(effect, color)
         response.success = True
         response.message = f"LED effect set to {effect}" if changed else "Effect already set"

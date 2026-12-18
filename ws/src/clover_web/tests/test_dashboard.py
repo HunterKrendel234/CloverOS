@@ -244,17 +244,46 @@ class MapTests(unittest.TestCase):
         self.assertIn("<polygon", svg)
         self.assertIn("test.txt", svg)
 
-    def test_map_image_bounds_includes_origin_and_markers(self) -> None:
-        markers = parse_map_text(
-            "1 0.33 0 0 0 0 0 0\n"
-            "2 0.33 1 0 0 0 0 0\n"
-            "3 0.33 0 1 0 0 0 0\n"
-            "4 0.33 1 1 0 0 0 0\n"
-        )
+    def test_map_image_bounds_use_only_rotated_corners_and_200_pixel_margin(self) -> None:
+        markers = parse_map_text(f"1 2 4 -5 0 {math.pi / 4}\n2 2 8 -5")
         bounds = compute_map_image_bounds(markers)
-        self.assertAlmostEqual(bounds["center_x"], 0.5, places=4)
-        self.assertAlmostEqual(bounds["center_y"], 0.5, places=4)
-        self.assertGreater(bounds["world_size"], 1.33)
+        left = 4 - math.sqrt(2)
+        self.assertAlmostEqual(bounds["min_x"], left)
+        self.assertAlmostEqual(bounds["max_x"], 9)
+        self.assertAlmostEqual(bounds["min_y"], -5 - math.sqrt(2))
+        self.assertAlmostEqual(bounds["max_y"], -5 + math.sqrt(2))
+        self.assertAlmostEqual(bounds["center_x"], (left + 9) / 2)
+        self.assertAlmostEqual(bounds["center_y"], -5)
+        for key in ("world_width", "world_height", "world_size"):
+            self.assertAlmostEqual(bounds[key], (9 - left) * 2000 / 1600)
+
+    def test_map_bounds_project_small_tilted_markers_without_a_minimum_side_length(self) -> None:
+        markers = parse_map_text(f"1 0.04 3 2 0 0 {math.pi / 3} 0")
+        bounds = compute_map_image_bounds(markers)
+        self.assertAlmostEqual(bounds["min_x"], 2.99)
+        self.assertAlmostEqual(bounds["max_x"], 3.01)
+        self.assertAlmostEqual(bounds["world_size"], 0.05)
+
+    def test_map_image_settings_survive_live_marker_updates(self) -> None:
+        config = {
+            "features": {"aruco": True, "aruco_map": True},
+            "aruco_map": {
+                "image_width": 1200, "image_height": 800, "image_margin": 100,
+                "markers": {"frame_id": "floor"},
+            },
+        }
+        with TemporaryDirectory() as directory:
+            maps = Path(directory)
+            (maps / "map.txt").write_text("1 2 3 4", encoding="utf-8")
+            info = load_map_info(config, maps)
+        self.assertEqual(info["parameters"]["markers_parent_frame"], "floor")
+        self.assertAlmostEqual(info["image_bounds"]["world_width"], 4)
+        self.assertAlmostEqual(info["image_bounds"]["world_height"], 800 / 300)
+        updated = apply_live_markers(info, parse_map_text("1 1 1 3\n2 1 5 3"))
+        self.assertAlmostEqual(updated["image_bounds"]["world_width"], 6)
+        self.assertAlmostEqual(updated["image_bounds"]["world_height"], 4)
+        self.assertAlmostEqual(updated["image_bounds"]["world_size"], 6)
+        self.assertIsNone(apply_live_markers(updated, [])["image_bounds"])
 
     def test_parse_short_map_rows_and_live_overlay(self) -> None:
         markers = parse_map_text("17 0.18 3.5 5.0\n")

@@ -142,6 +142,28 @@ for (const [index, rotation, expectedNose, expectedLeft, motion] of [
   assert.equal(velocityArrow.visible, false, "The velocity arrow has a deadband");
 }
 
+const floorMap = { enabled: true, filename: "map.txt", markers: [
+  { id: 1, x: 4, y: -5, z: 0, length: 2, roll: 0, pitch: 0, yaw: Math.PI / 4 },
+] };
+renderMap3d(floorMap);
+assert.equal(state.mapBounds.center_x, 4);
+assert.equal(state.mapBounds.center_y, -5);
+assert(Math.abs(state.mapBounds.world_width - 2 * Math.SQRT2 * 2000 / 1600) < 1e-6);
+
+state.status = { aruco_map: { image_revision: "rectangular" } };
+state.three.renderer.capabilities = { getMaxAnisotropy: () => 1 };
+THREE.TextureLoader.prototype.load = (_url, ready) => ready(new THREE.Texture());
+renderMap3d({
+  ...floorMap, parameters: { markers_parent_frame: "floor" },
+  image_bounds: { center_x: 4, center_y: -5, world_width: 6, world_height: 4, world_size: 6 },
+});
+const [plane] = state.three.floorMapGroup.children;
+assert.equal(state.markerFrame, "floor");
+assertVector(plane.position, [4, -5, -0.004], "Floor texture is centered in marker coordinates");
+assert.equal(plane.geometry.parameters.width, 6);
+assert.equal(plane.geometry.parameters.height, 4);
+state.status = null;
+
 renderMap3d({ enabled: true, filename: "map.txt", markers: [
   { id: 7, x: 1, y: 2, z: 3, length: 0.4, roll: 0, pitch: Math.PI / 2, yaw: 0, quaternion: [0, half, 0, half] },
 ] });

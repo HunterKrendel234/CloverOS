@@ -46,7 +46,7 @@ ln -sfn /boot/firmware/clover-wifi.ini "$ROOTFS/etc/clover/wifi.ini"
 ln -sfn /etc/nginx/sites-available/clover "$ROOTFS/etc/nginx/sites-enabled/clover"
 rm -f "$ROOTFS/etc/nginx/sites-enabled/default"
 install -D -m 0755 "$REPO_ROOT/system/clover-growroot" "$ROOTFS/usr/local/sbin/clover-growroot"
-for unit in clover-led clover-growroot clover-wifi clover clover-log-archive clover-web-backend clover-web clover-ttyd clover-autocalib clover-show; do
+for unit in pigpiod clover-led clover-growroot clover-wifi clover clover-log-archive clover-web-backend clover-web clover-ttyd clover-autocalib clover-show; do
     copy_unit "$unit"
 done
 
@@ -119,9 +119,10 @@ cat > "$ROOTFS/usr/lib/python3/dist-packages/clover_compat.pth" <<'EOF'
 import clover_compat_runtime._autoload
 EOF
 chroot "$ROOTFS" /usr/bin/chown -R clover:clover /home/clover
+chroot "$ROOTFS" /usr/sbin/runuser -u clover -- /usr/bin/python3 -c 'import pigpio'
 
 systemctl --root="$ROOTFS" enable clover-growroot.service avahi-daemon.service NetworkManager.service chrony.service \
-    clover-wifi.service clover.service clover-led.service clover-web-backend.service clover-web.service clover-ttyd.service clover-autocalib.service
+    pigpiod.service clover-wifi.service clover.service clover-led.service clover-web-backend.service clover-web.service clover-ttyd.service clover-autocalib.service
 systemctl --root="$ROOTFS" disable clover-show.service nginx.service 2>/dev/null || true
 systemctl --root="$ROOTFS" mask ttyd.service serial-getty@ttyAMA0.service serial-getty@ttyS0.service
 # Keep package maintenance manual so it cannot compete with the flight stack.

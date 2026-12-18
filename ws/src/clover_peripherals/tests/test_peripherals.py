@@ -461,7 +461,11 @@ class PeripheralTests(unittest.TestCase):
             self.assertEqual(node._last_state, ("fill", 12, 34, 56, True))
 
             node._on_rc(RCIn(channels=[1000, 1500, 2000, 2200]))
-            self.assertEqual((node._effect, node._color), ("fill", (30, 180, 50)))
+            self.assertEqual(node._last_state, ("fill", 12, 34, 56, True))
+            now += 2.1
+            node._check_rc()
+            node._on_rc(RCIn(channels=[1500] * 4))
+            self.assertEqual(node._last_state, ("fill", 12, 34, 56, True))
             for mode, color in (
                 ("ACRO", (245, 155, 0)),
                 ("ALTCTL", (255, 255, 40)),
@@ -487,8 +491,42 @@ class PeripheralTests(unittest.TestCase):
             now += 2.1
             node._check_rc()
             self.assertEqual(node._effect, "rainbow")
+            node._set_effect(manual, SetLEDEffect.Response())
             node._on_fcu_state(State(connected=False))
+            self.assertFalse(node._user_effect_active)
             self.assertEqual((node._effect, node._color), ("blink", (255, 50, 50)))
+
+    def _led_with_user_effect(self):
+        with patch.object(LedNode, "_initialize_strip"):
+            node = LedNode()
+        self.addCleanup(node.destroy_node)
+        node._on_fcu_state(State(connected=True, mode="POSCTL"))
+        request = SetLEDEffect.Request(effect="blink", r=12, g=34, b=56)
+        self.assertTrue(node._set_effect(request, SetLEDEffect.Response()).success)
+        return node
+
+    def test_led_preserves_user_effect_through_flight_and_disarmed_return(self) -> None:
+        node = self._led_with_user_effect()
+        for auto_mode in ("AUTO.LAND", "AUTO.RTL", "AUTO.MISSION"):
+            with self.subTest(auto_mode=auto_mode):
+                for mode, armed in (("OFFBOARD", True), (auto_mode, True), ("POSCTL", False)):
+                    node._on_fcu_state(State(connected=True, mode=mode, armed=armed))
+                    self.assertEqual((node._effect, node._color), ("blink", (12, 34, 56)))
+
+    def test_led_rc_mode_switch_overrides_user_effect(self) -> None:
+        node = self._led_with_user_effect()
+        node._on_fcu_state(State(connected=True, mode="STABILIZED"))
+        self.assertEqual(node._last_state, ("fill", 30, 180, 50, True))
+        node._on_fcu_state(State(connected=True, mode="OFFBOARD"))
+        self.assertEqual(node._last_state, ("fill", 220, 20, 250, True))
+
+    def test_led_pilot_takeover_overrides_user_effect(self) -> None:
+        for mode in ("OFFBOARD", "AUTO.LAND"):
+            with self.subTest(mode=mode):
+                node = self._led_with_user_effect()
+                node._on_fcu_state(State(connected=True, mode=mode, armed=True))
+                node._on_fcu_state(State(connected=True, mode="POSCTL", armed=True))
+                self.assertEqual(node._last_state, ("fill", 50, 100, 220, True))
 
     def test_led_low_battery_uses_cell_voltage_or_pack_voltage_on_transitions(self) -> None:
         with patch.object(LedNode, "_initialize_strip"):

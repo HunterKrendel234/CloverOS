@@ -1,0 +1,11 @@
+[Unit]
+Description=pigpio daemon for local GPIO and servo control
+
+[Service]
+Type=simple
+# Use PWM for timing so the WS281x strip can use PCM on GPIO 21.
+ExecStart=/usr/local/bin/pigpiod -g -l -t 0 -x 0x0FFF3FF0
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
