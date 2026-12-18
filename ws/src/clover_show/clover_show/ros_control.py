@@ -51,12 +51,18 @@ class CloverControl:
             "param_get": node.create_client(GetParameters, "/mavros/param/get_parameters"),
             "param_set": node.create_client(ParamSetV2, "/mavros/param/set"),
         }
+        self._locks = {key: threading.Lock() for key in self.clients}
 
     def call(self, key: str, request: Any, timeout: float = 5.0) -> Any | None:
         if self.stopping.is_set():
             return None
         deadline = time.monotonic() + timeout
         client = self.clients[key]
+        # Include contention with the telemetry thread in the flight loop's time budget.
+        lock = self._locks[key]
+        if not lock.acquire(timeout=max(0.0, timeout)):
+            self.node.get_logger().warning(f"Service {key} timed out")
+            return None
         try:
             discovery_deadline = min(deadline, time.monotonic() + 0.5)
             while not client.service_is_ready():
@@ -91,6 +97,8 @@ class CloverControl:
         except Exception as exc:  # ROS reports transport/service exceptions through the future.
             self.node.get_logger().warning(f"Service {key} failed: {exc}")
             return None
+        finally:
+            lock.release()
 
     def get_telemetry(self, frame_id: str = "map", *, timeout: float = 2.0) -> Any | None:
         request = GetTelemetry.Request()

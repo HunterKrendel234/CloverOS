@@ -11,9 +11,10 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from clover_show.animation import Frame
 from clover_show.protocol import StreamDecoder, create_action_message, create_request
@@ -160,6 +161,33 @@ class RuntimeTests(unittest.TestCase):
             request = call.call_args.args[1]
             self.assertEqual((request.effect, request.r, request.g, request.b), ("wipe", 255, 0, 0))
 
+    def test_pending_telemetry_serializes_only_the_same_service(self):
+        control = self.node.control
+        telemetry = control.clients["get_telemetry"]
+        pending = Future()
+        started = threading.Event()
+
+        def request(_request):
+            started.set()
+            return pending
+
+        telemetry.call_async.side_effect = request
+        landed = Future()
+        landed.set_result("land accepted")
+        control.clients["land"].call_async.return_value = landed
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            first = executor.submit(control.get_telemetry, "map")
+            try:
+                self.assertTrue(started.wait(1.0))
+                self.assertIsNone(control.get_telemetry("body", timeout=0.02))
+                telemetry.call_async.assert_called_once()
+                self.assertEqual(control.call("land", object(), timeout=0.5), "land accepted")
+            finally:
+                pending.set_result("position")
+            self.assertEqual(first.result(timeout=1.0), "position")
+        self.assertEqual(control.get_telemetry("body"), "position")
+        self.assertEqual(telemetry.call_async.call_count, 2)
+
     def test_watchdog_tracks_covariance_and_ignores_velocity_only_raw_targets(self):
         self.connect_fcu(armed=True)
         watchdog = self.watchdog
@@ -211,20 +239,123 @@ class RuntimeTests(unittest.TestCase):
         self.assertIsNone(self.watchdog.action)
         self.watchdog.set_attitude_client.call_async.assert_not_called()
 
-    def test_takeoff_uses_relative_climb_and_landing_never_disarms_on_timeout(self):
+    def test_takeoff_confirms_relative_climb_at_show_speed(self):
+        self.connect_fcu(armed=True)
+        control = self.node.control = Mock()
+        control.get_telemetry.side_effect = [
+            SimpleNamespace(connected=True, armed=True, mode="OFFBOARD", x=1.0, y=2.0, z=z)
+            for z in (12.0, 12.3, 12.9)
+        ]
+        self.node.takeoff(1.0, "aruco_map")
+        control.navigate.assert_called_once_with(z=1.0, speed=1.5, frame_id="body", auto_arm=True)
+        self.assertEqual(control.get_telemetry.call_count, 3)
+        control.set_led.assert_called_with("blink_fast", 0, 255, 0)
+        self.node.logger.warning.assert_not_called()
+
+    def test_takeoff_timeout_reports_partial_climb_and_keeps_green_indication(self):
+        self.connect_fcu(armed=True)
+        control = self.node.control = Mock()
+        self.node.config.set("FLIGHT", "takeoff_time", 0.07)
+        control.get_telemetry.side_effect = [
+            SimpleNamespace(connected=True, armed=True, mode="OFFBOARD", x=1.0, y=2.0, z=z)
+            if z is not None else None for z in (12.0, 12.1, None, 12.4)
+        ]
+        with patch.object(self.client_module, "time") as clock:
+            clock.monotonic.return_value = self.node._state_received
+
+            def advance(seconds):
+                clock.monotonic.return_value += seconds
+
+            clock.sleep.side_effect = advance
+            self.node.takeoff(1.0, "aruco_map")
+        self.node.logger.warning.assert_called_once()
+        warning = self.node.logger.warning.call_args.args[0]
+        for detail in ("start_z=12.0", "last_z=12.4", "height=1.0", "samples=2", "OFFBOARD"):
+            self.assertIn(detail, warning)
+        self.assertEqual(control.set_led.call_args_list, [
+            call("wipe", 255, 0, 0), call("blink_fast", 0, 255, 0)])
+
+    def test_takeoff_and_waypoint_timeouts_still_run_fly_and_land(self):
+        self.connect_fcu(armed=True)
+        self.node.config.set("FLIGHT", "takeoff_time", 0.0)
+        self.node.config.set("FLIGHT", "reach_first_point_time", 0.0)
+        control = self.node.control = Mock()
+        control.get_telemetry.return_value = SimpleNamespace(connected=True, x=0.0, y=0.0, z=0.0)
+        landed = threading.Event()
+        self.node.land = Mock(side_effect=lambda **kwargs: landed.set())
+        self.addCleanup(self.node.runner.stop, wait=True)
+        frames = [Frame(i, 1.0, 2.0, 3.0, math.nan, 1, 2, 3, 0.0, action)
+                  for i, action in enumerate(("takeoff", "reach", "fly", "land"))]
+        self.node.runner.start(frames, time.time())
+        self.assertTrue(landed.wait(1.0))
+        control.set_position.assert_called_once()
+        self.assertEqual(self.node.logger.warning.call_count, 2)
+        warnings = self.node.logger.warning.call_args_list
+        self.assertIn("samples=0", warnings[0].args[0])
+        self.assertIn("reach timed out", warnings[1].args[0])
+        control.set_led.assert_any_call("blink_fast", 0, 255, 0)
+
+    def test_takeoff_rejected_or_cancelled_does_not_signal_success(self):
+        self.connect_fcu(armed=True)
+        control = self.node.control = Mock()
+        control.get_telemetry.return_value = SimpleNamespace(connected=True, x=0.0, y=0.0, z=0.0)
+        control.navigate.return_value = SimpleNamespace(success=False, message="Arming denied")
+        with self.assertRaisesRegex(RuntimeError, "Arming denied"):
+            self.node.takeoff(1.0, "map")
+        control.set_led.assert_called_with("fill", 0, 0, 0)
+
+        control.set_led.reset_mock()
+
+        def cancel(**kwargs):
+            self.node.runner.stop()
+            return SimpleNamespace(success=True)
+
+        control.navigate.side_effect = cancel
+        self.node.takeoff(1.0, "map")
+        control.set_led.assert_called_once_with("wipe", 255, 0, 0)
+        self.node.logger.warning.assert_not_called()
+
+    def test_takeoff_and_waypoint_timeouts_require_fresh_armed_offboard_state(self):
         self.connect_fcu(armed=True)
         control = self.node.control = Mock()
         self.node.config.set("FLIGHT", "takeoff_time", 0.0)
-        position = SimpleNamespace(connected=True, x=1.0, y=2.0, z=12.0)
-        control.get_telemetry.return_value = position
-        with self.assertRaisesRegex(RuntimeError, "climb"):
-            self.node.takeoff(1.0, "aruco_map")
-        control.navigate.assert_called_once_with(z=1.0, frame_id="body", auto_arm=True)
+        self.node.config.set("FLIGHT", "reach_first_point_time", 0.0)
+        control.get_telemetry.return_value = SimpleNamespace(connected=True, x=0.0, y=0.0, z=0.0)
+        for action in ("takeoff", "reach", "reach_arm"):
+            frame = Frame(0, 1.0, 2.0, 3.0, math.nan, 1, 2, 3, 0.0, action)
+            for state in (None, SimpleNamespace(armed=False, mode="OFFBOARD"),
+                          SimpleNamespace(armed=True, mode="POSCTL")):
+                with self.subTest(action=action, state=state), patch.object(
+                        self.node, "connected_state", side_effect=[self.node.fcu_state, state]):
+                    with self.assertRaisesRegex(RuntimeError, "disconnected or stale|left armed OFFBOARD"):
+                        self.node.execute_frame(frame)
+                    if action == "takeoff":
+                        control.set_led.assert_called_with("fill", 0, 0, 0)
+        self.node.logger.warning.assert_not_called()
+
+    def test_landing_never_disarms_on_timeout(self):
+        self.connect_fcu(armed=True)
+        control = self.node.control = Mock()
         self.node.config.set("FLIGHT", "land_timeout", 0.0)
         with self.assertRaisesRegex(RuntimeError, "landing has not been confirmed"):
             self.node.land(use_leds=False)
         control.trigger.assert_called_once_with("land")
         control.set_armed.assert_not_called()
+
+    def test_calibration_skips_only_disabled_magnetometer(self):
+        control = self.node.control = Mock()
+        for values, expected in (
+                ([1, 0, 2, 0, 0], "OK"),
+                ([1, 0, 2, 1, 5], "OK"),
+                ([1, None, 2, 0, None], "OK"),
+                ([1, 0, 2, 1, 0], "mag: uncalibrated"),
+                ([1, None, 2, 1, 0], "NO_INFO"),
+                ([0, 0, 0, 0, 5], "gyro: uncalibrated; acc: uncalibrated")):
+            with self.subTest(values=values):
+                control.get_params.return_value = values
+                self.assertEqual(self.node.calibration_status(), expected)
+                control.get_params.assert_called_with(
+                    "CAL_GYRO0_ID", "CAL_MAG0_ID", "CAL_ACC0_ID", "SYS_HAS_MAG", "EKF2_MAG_TYPE")
 
     def test_telemetry_uses_calibration_ids_battery_fallback_and_configured_frame(self):
         self.connect_fcu()
@@ -238,7 +369,7 @@ class RuntimeTests(unittest.TestCase):
             name: Mock() for name in ("navigate", "set_position", "set_rates", "set_mode",
                                       "get_telemetry", "arming", "land", "param_get")
         }
-        control.get_params.side_effect = ([1, 0, None], [3.5, 4.5, 3])
+        control.get_params.side_effect = ([1, 0, None, 1, 0], [3.5, 4.5, 3])
         telemetry = self.node.telemetry()
         self.assertEqual(telemetry["calibration_status"], "mag: uncalibrated")
         self.assertEqual(telemetry["battery"], (12.0, 0.5))
@@ -262,11 +393,12 @@ class RuntimeTests(unittest.TestCase):
         self.connect_fcu(armed=True)
         self.node.config.set("FLIGHT", "reach_first_point_time", 0.03)
         control = self.node.control = Mock()
-        frame = Frame(0, 1.0, 2.0, 3.0, math.nan, 0, 0, 0, 0.1)
+        frame = Frame(0, 1.0, 2.0, 3.0, math.nan, 0, 0, 0, 0.1, "reach")
         control.navigate.return_value = SimpleNamespace(success=False, message="Can't transform waypoint")
         with self.assertRaisesRegex(RuntimeError, "Can't transform waypoint"):
-            self.node.reach_point(frame, "aruco_36")
+            self.node.execute_frame(frame)
         control.get_telemetry.assert_not_called()
+        self.node.logger.warning.assert_not_called()
 
         control.navigate.return_value = SimpleNamespace(success=True)
         telemetry = SimpleNamespace(connected=True, armed=True, mode="POSCTL", x=1.0, y=2.0, z=3.0)
@@ -274,6 +406,27 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse(self.node.reach_point(frame, "aruco_36"))
         telemetry.mode = "OFFBOARD"
         self.assertTrue(self.node.reach_point(frame, "aruco_36"))
+
+    def test_reach_arm_continues_only_on_timeout_with_a_valid_waypoint(self):
+        self.connect_fcu()
+        self.node.config.set("FLIGHT", "takeoff_time", 0.0)
+        control = self.node.control = Mock()
+        frame = Frame(1, 1.0, 2.0, math.nan, math.nan, 1, 2, 3, 0.1, "reach_arm")
+        with self.assertRaisesRegex(RuntimeError, "Invalid waypoint"):
+            self.node.execute_frame(frame)
+        control.navigate.assert_not_called()
+
+        def arm(**kwargs):
+            self.connect_fcu(armed=True)
+            return SimpleNamespace(success=True)
+
+        frame.z = 3.0
+        control.navigate.side_effect = arm
+        self.node.execute_frame(frame)
+        self.assertTrue(control.navigate.call_args.kwargs["auto_arm"])
+        self.node.logger.warning.assert_called_once()
+        self.assertIn("reach_arm timed out", self.node.logger.warning.call_args.args[0])
+        control.set_led.assert_called_once_with("fill", 1, 2, 3)
 
     def test_landing_reports_rejection_and_disconnected_state(self):
         self.connect_fcu(armed=True)

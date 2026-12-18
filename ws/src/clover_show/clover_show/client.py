@@ -221,6 +221,13 @@ class CloverShowNode(Node):
             return state
         return None
 
+    def _require_armed_offboard(self) -> None:
+        state = self.connected_state()
+        if not state:
+            raise RuntimeError("FCU telemetry is disconnected or stale")
+        if not state.armed or state.mode != "OFFBOARD":
+            raise RuntimeError(f"FCU left armed OFFBOARD (mode: {state.mode})")
+
     def _battery_callback(self, message: BatteryState) -> None:
         self.battery_state = message
         self._battery_received = time.monotonic()
@@ -409,12 +416,14 @@ class CloverShowNode(Node):
         return failures
 
     def calibration_status(self) -> str:
-        names = ("CAL_GYRO0_ID", "CAL_MAG0_ID", "CAL_ACC0_ID")
-        labels = ("gyro", "mag", "acc")
-        responses = self.control.get_params(*names)
-        uncalibrated = [f"{label}: uncalibrated" for label, response in zip(labels, responses)
-                        if response == 0]
-        return "; ".join(uncalibrated) or ("NO_INFO" if None in responses else "OK")
+        gyro, mag, acc, has_mag, mag_type = self.control.get_params(
+            "CAL_GYRO0_ID", "CAL_MAG0_ID", "CAL_ACC0_ID", "SYS_HAS_MAG", "EKF2_MAG_TYPE"
+        )
+        checks: list[tuple[str, int | float | None]] = [("gyro", gyro), ("acc", acc)]
+        if has_mag != 0 and mag_type != 5:
+            checks.insert(1, ("mag", mag))
+        uncalibrated = [f"{label}: uncalibrated" for label, value in checks if value == 0]
+        return "; ".join(uncalibrated) or ("NO_INFO" if any(value is None for _, value in checks) else "OK")
 
     def load_params(self) -> bool:
         state = self.connected_state()
@@ -480,7 +489,10 @@ class CloverShowNode(Node):
         if frame.action in ("reach", "reach_arm"):
             if (not self.reach_point(frame, frame_id, auto_arm=frame.action == "reach_arm") and
                     not self.runner.cancelled):
-                raise RuntimeError("Clover did not reach the requested point")
+                self._require_armed_offboard()
+                self.get_logger().warning(
+                    f"{frame.action} timed out at frame {frame.number} in {frame_id}, "
+                    "continuing animation while armed in OFFBOARD")
         elif frame.action in ("fly", "arm"):
             if not frame.pose_is_valid():
                 raise ValueError("Invalid animation pose")
@@ -491,31 +503,45 @@ class CloverShowNode(Node):
             self.control.set_led("fill", *frame.get_color())
 
     def takeoff(self, height: float, frame_id: str) -> None:
-        start = self.control.get_telemetry(frame_id)
-        if not _valid_position(start):
-            raise RuntimeError("Takeoff requires a valid starting pose")
         use_leds = self.config.led_use and self.config.led_takeoff_indication
-        if use_leds:
-            self.control.set_led("wipe", 255, 0, 0)
-        climbed = False
+        takeoff_ok = False
         try:
+            start = self.control.get_telemetry(frame_id)
+            if not _valid_position(start):
+                raise RuntimeError("Takeoff requires a valid starting pose")
+            if use_leds:
+                self.control.set_led("wipe", 255, 0, 0)
             if self.runner.cancelled:
                 return
-            response = self.control.navigate(z=height, frame_id="body", auto_arm=True)
+            response = self.control.navigate(z=height, speed=1.5, frame_id="body", auto_arm=True)
             _require_service_success(response, "Takeoff navigate")
+            last_z = math.nan
+            samples = 0
             for telemetry in self._offboard_positions(frame_id, self.config.flight_takeoff_time):
-                if telemetry.z - start.z >= height - 0.2:
-                    climbed = True
+                last_z = telemetry.z
+                samples += 1
+                if last_z - start.z >= height - 0.2:
+                    break
+            else:
+                if self.runner.cancelled:
                     return
-            if not self.runner.cancelled:
-                raise RuntimeError("Takeoff climb was not confirmed")
+                self._require_armed_offboard()
+                self.get_logger().warning(
+                    f"Takeoff climb timed out (start_z={start.z:.3f}, last_z={last_z:.3f}, "
+                    f"height={height:.3f}, samples={samples}), continuing animation while armed in OFFBOARD")
+            takeoff_ok = True
         finally:
             if use_leds and not self.runner.cancelled:
-                self.control.set_led("blink_fast" if climbed else "fill", 0, 255 if climbed else 0, 0)
+                if takeoff_ok:
+                    self.control.set_led("blink_fast", 0, 255, 0)
+                else:
+                    self.control.set_led("fill", 0, 0, 0)
 
     def reach_point(self, frame: Frame, frame_id: str, auto_arm: bool = False) -> bool:
-        if not frame.pose_is_valid() or self.runner.cancelled:
+        if self.runner.cancelled:
             return False
+        if not frame.pose_is_valid():
+            raise RuntimeError("Invalid waypoint pose")
         response = self.control.navigate(x=frame.x, y=frame.y, z=frame.z, yaw=frame.yaw,
                                          frame_id=frame_id, auto_arm=auto_arm)
         _require_service_success(response, "Waypoint navigate")
@@ -534,11 +560,9 @@ class CloverShowNode(Node):
             telemetry = self.control.get_telemetry(frame_id, timeout=min(2.0, remaining))
             if self.runner.cancelled or time.monotonic() >= deadline:
                 return
-            state = self.connected_state()
-            if not state or (telemetry is not None and not telemetry.connected):
+            if telemetry is not None and not telemetry.connected:
                 raise RuntimeError("FCU telemetry is disconnected or stale")
-            if not state.armed or state.mode != "OFFBOARD":
-                raise RuntimeError(f"FCU left armed OFFBOARD (mode: {state.mode})")
+            self._require_armed_offboard()
             if _valid_position(telemetry) and telemetry.armed and telemetry.mode == "OFFBOARD":
                 yield telemetry
             time.sleep(min(0.025, max(0.0, deadline - time.monotonic())))

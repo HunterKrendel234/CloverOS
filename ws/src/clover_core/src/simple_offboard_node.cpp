@@ -404,7 +404,7 @@ private:
     const clover_msgs::srv::GetTelemetry::Request & request,
     clover_msgs::srv::GetTelemetry::Response & response)
   {
-    const auto stamp = now();
+    const rclcpp::Time latest(0, 0, get_clock()->get_clock_type());
     const std::string frame_id = request.frame_id.empty() ? local_frame_ : request.frame_id;
     response.frame_id = frame_id;
     response.x = response.y = response.z = NAN;
@@ -431,17 +431,26 @@ private:
       response.mode = state.mode;
     }
 
+    const auto fresh_transform = [this](const std_msgs::msg::Header & header) {
+        // A latest lookup through only static transforms has a zero stamp.
+        return (header.stamp.sec == 0 && header.stamp.nanosec == 0) ||
+               !timed_out(header, local_position_timeout_);
+      };
     try {
-      const auto transform = tf_buffer_.lookupTransform(
-        frame_id, fcu_frame_, stamp, telemetry_transform_timeout_);
-      response.x = transform.transform.translation.x;
-      response.y = transform.transform.translation.y;
-      response.z = transform.transform.translation.z;
-      double yaw, pitch, roll;
-      tf2::getEulerYPR(transform.transform.rotation, yaw, pitch, roll);
-      response.yaw = static_cast<float>(yaw);
-      response.pitch = static_cast<float>(pitch);
-      response.roll = static_cast<float>(roll);
+      if (!tf_buffer_.canTransform(frame_id, fcu_frame_, latest)) {
+        wait_transform(frame_id, fcu_frame_, latest, telemetry_transform_timeout_);
+      }
+      const auto transform = tf_buffer_.lookupTransform(frame_id, fcu_frame_, latest);
+      if (fresh_transform(transform.header)) {
+        response.x = transform.transform.translation.x;
+        response.y = transform.transform.translation.y;
+        response.z = transform.transform.translation.z;
+        double yaw, pitch, roll;
+        tf2::getEulerYPR(transform.transform.rotation, yaw, pitch, roll);
+        response.yaw = static_cast<float>(yaw);
+        response.pitch = static_cast<float>(pitch);
+        response.roll = static_cast<float>(roll);
+      }
     } catch (const tf2::TransformException & error) {
       RCLCPP_DEBUG(get_logger(), "%s", error.what());
     }
@@ -451,10 +460,17 @@ private:
         Vector3Stamped input;
         input.header = velocity.header;
         input.vector = velocity.twist.linear;
-        auto output = tf_buffer_.transform(input, frame_id, tf_timeout(telemetry_transform_timeout_));
-        response.vx = output.vector.x;
-        response.vy = output.vector.y;
-        response.vz = output.vector.z;
+        // MAVROS velocity can be stamped just ahead of the newest pose in TF.
+        const rclcpp::Time velocity_stamp(input.header.stamp, get_clock()->get_clock_type());
+        if (!tf_buffer_.canTransform(frame_id, input.header.frame_id, velocity_stamp)) {
+          input.header.stamp = latest;
+        }
+        const auto output = tf_buffer_.transform(input, frame_id);
+        if (fresh_transform(output.header)) {
+          response.vx = output.vector.x;
+          response.vy = output.vector.y;
+          response.vz = output.vector.z;
+        }
       } catch (const tf2::TransformException &) {
       }
       response.yaw_rate = velocity.twist.angular.z;
