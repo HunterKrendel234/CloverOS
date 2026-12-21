@@ -614,15 +614,18 @@ class DashboardNode(Node):
                 "tf": () if attitude_only else (*self._static_tf.values(), *self._tf.values()),
             }
         if raw:
-            result = {"sample_time": now, "pose": sample["pose"], "imu": sample["imu"]}
+            result = {
+                "sample_time": now, "pose": sample["pose"], "imu": sample["imu"],
+                "led": sample["led"], "armed": sample["armed"],
+            }
             if not attitude_only:
                 result.update(
                     velocity=sample["velocity"], rangefinder={
                         key: sample["rangefinder"][key] for key in
                         ("range_m", "valid", "frame_id", "last_received", "enabled")
                     },
-                    range_timeout=self._stale_timeout_sec, led=sample["led"],
-                    target=sample["target"], tf=sample["tf"], armed=sample["armed"],
+                    range_timeout=self._stale_timeout_sec,
+                    target=sample["target"], tf=sample["tf"],
                     aruco_enabled=aruco_map_enabled,
                 )
             return result

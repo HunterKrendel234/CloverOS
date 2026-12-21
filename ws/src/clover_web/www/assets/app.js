@@ -40,6 +40,7 @@
     socketPage: null, lastFrame: 0, lastSample: 0, lastReadout: 0 };
   const attitudeReadout = window.THREE ? new THREE.Euler(0, 0, 0, "ZYX") : null;
   const readoutQuaternion = window.THREE ? new THREE.Quaternion() : null;
+  let droneLoad, glowTexture, rotorTexture;
 
   const themeKey = "clover-docs-theme";
   const themeRoot = document.documentElement;
@@ -54,8 +55,11 @@
     document.querySelector('meta[name="theme-color"]').content = palette.getPropertyValue("--bg").trim();
 
     const background = palette.getPropertyValue("--scene-bg").trim();
-    state.three?.scene.background.set(background);
-    state.calibrationThree?.scene.background.set(background);
+    for (const model of [state.three, state.calibrationThree]) {
+      if (!model) continue;
+      model.scene.background.set(background);
+      applyDroneTheme(model, light);
+    }
     state.calibrationThree?.horizon.material.color.set(palette.getPropertyValue("--grid-center").trim());
     if (state.three) {
       const { grid, gridDivisions } = state.three;
@@ -789,102 +793,163 @@ ${JSON.stringify(data.message, null, 2)}` : `${data.type}
     return root;
   }
 
-  function buildDroneModel({ scale = 1.0, showAxes = true } = {}) {
+  function addSceneLights(scene) {
+    const key = new THREE.DirectionalLight(0xffffff, 0.8);
+    key.position.set(-4, 9, 5);
+    const fill = new THREE.DirectionalLight(0xdceaff, 0.5);
+    fill.position.set(5, 2, -4);
+    const ambient = new THREE.HemisphereLight(0xf4f4f5, 0x27272a, 1.1);
+    scene.add(ambient, key, fill);
+    return ambient;
+  }
+
+  function applyDroneTheme(model, light) {
+    model.ambient.intensity = light ? 0.55 : 1.1;
+    model.glow.material.opacity = light ? 0.22 : 0.48;
+    model.blurMaterial?.color.setHex(light ? 0x335978 : 0xc3ebff);
+    model.drone.getObjectByName("nose").setColor(light ? 0x087a99 : 0x67e8f9);
+  }
+
+  function radialTexture(stops) {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 128;
+    const context = canvas.getContext("2d");
+    const gradient = context.createRadialGradient(64, 64, 0, 64, 64, 64);
+    for (const [radius, alpha] of stops) gradient.addColorStop(radius, `rgba(255,255,255,${alpha})`);
+    context.fillStyle = gradient;
+    context.fillRect(0, 0, 128, 128);
+    return new THREE.CanvasTexture(canvas);
+  }
+
+  function buildPlaceholder(ledMaterial) {
     const group = new THREE.Group();
-
-    const frameMat = new THREE.MeshStandardMaterial({ color: 0x2c2c34, metalness: 0.2, roughness: 0.55 });
-    const topMat = new THREE.MeshStandardMaterial({ color: 0x45454f, metalness: 0.15, roughness: 0.45 });
-    const armMat = new THREE.MeshStandardMaterial({ color: 0x3b3b44, metalness: 0.25, roughness: 0.5 });
-    const motorMat = new THREE.MeshStandardMaterial({ color: 0x71717a, metalness: 0.35, roughness: 0.35 });
-    const frontMat = new THREE.MeshStandardMaterial({ color: 0xf4f4f5, emissive: 0x27272a, roughness: 0.3 });
-
-    // Compact chamfered octagonal central hub
-    const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.105, 0.118, 0.036, 8), frameMat);
+    const frame = new THREE.MeshStandardMaterial({ color: 0x45454f });
+    const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.068, 0.076, 0.04, 8), frame);
     hub.rotation.x = Math.PI / 2;
-    hub.rotation.y = Math.PI / 8;
     group.add(hub);
-
-    const topPlate = new THREE.Mesh(new THREE.CylinderGeometry(0.072, 0.082, 0.012, 8), topMat);
-    topPlate.rotation.x = Math.PI / 2;
-    topPlate.rotation.y = Math.PI / 8;
-    topPlate.position.z = 0.022;
-    group.add(topPlate);
-
-    // Sleek carbon X-arms
-    const arm1 = new THREE.Mesh(new THREE.BoxGeometry(0.45, 0.018, 0.014), armMat);
-    arm1.rotation.z = Math.PI / 4;
-    group.add(arm1);
-    const arm2 = new THREE.Mesh(new THREE.BoxGeometry(0.45, 0.018, 0.014), armMat);
-    arm2.rotation.z = -Math.PI / 4;
-    group.add(arm2);
-
-    // Subtle forward indicator bar along +X
-    const noseBar = new THREE.Mesh(new THREE.BoxGeometry(0.042, 0.052, 0.012), frontMat);
-    noseBar.position.set(0.108, 0, 0.016);
-    group.add(noseBar);
-
-    // Four motors + minimalist rotor rings (front pair lighter for clear heading)
-    const motorOffset = 0.158;
-    for (const sx of [-1, 1]) {
-      for (const sy of [-1, 1]) {
-        const isFront = sx > 0;
-        const motor = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.022, 0.026, 16), motorMat);
-        motor.rotation.x = Math.PI / 2;
-        motor.position.set(sx * motorOffset, sy * motorOffset, 0.014);
-        group.add(motor);
-
-        const disc = new THREE.Mesh(
-          new THREE.CircleGeometry(0.088, 32),
-          new THREE.MeshBasicMaterial({
-            color: isFront ? 0xe4e4e7 : 0x71717a,
-            transparent: true,
-            opacity: isFront ? 0.12 : 0.07,
-            side: THREE.DoubleSide,
-            depthWrite: false,
-          }),
-        );
-        disc.position.set(sx * motorOffset, sy * motorOffset, 0.028);
-        group.add(disc);
-
-        const ring = new THREE.Mesh(
-          new THREE.RingGeometry(0.084, 0.091, 32),
-          new THREE.MeshBasicMaterial({
-            color: isFront ? 0xd4d4d8 : 0x63636e,
-            side: THREE.DoubleSide,
-            transparent: true,
-            opacity: isFront ? 0.78 : 0.48,
-          }),
-        );
-        ring.position.set(sx * motorOffset, sy * motorOffset, 0.029);
+    const arm = new THREE.Mesh(new THREE.BoxGeometry(0.25, 0.015, 0.012), frame);
+    arm.rotation.z = Math.PI / 4;
+    group.add(arm);
+    const cross = arm.clone();
+    cross.rotation.z = -Math.PI / 4;
+    group.add(cross);
+    const guard = new THREE.Mesh(new THREE.RingGeometry(0.078, 0.084, 32),
+      new THREE.MeshBasicMaterial({ color: 0x9ca3af, side: THREE.DoubleSide }));
+    for (const x of [-0.083, 0.083]) {
+      for (const y of [-0.083, 0.083]) {
+        const ring = guard.clone();
+        ring.position.set(x, y, 0.026);
         group.add(ring);
       }
     }
+    group.add(new THREE.Mesh(new THREE.RingGeometry(0.076, 0.083, 48), ledMaterial));
+    return group;
+  }
 
-    // Integrated compact LED ring beneath central hub
-    const halo = new THREE.Mesh(
-      new THREE.RingGeometry(0.118, 0.132, 48),
-      new THREE.MeshBasicMaterial({ color: 0x52525b, side: THREE.DoubleSide, transparent: true, opacity: 0.45 }),
+  function buildDroneModel({ scale }) {
+    const drone = new THREE.Group();
+    const ledMaterial = new THREE.MeshStandardMaterial({ color: 0x6b7280, side: THREE.DoubleSide });
+    const placeholder = buildPlaceholder(ledMaterial);
+    placeholder.scale.setScalar(scale);
+    drone.add(placeholder);
+
+    // Keep the helpers in ROS body coordinates, independent of the glTF axes.
+    drone.add(new THREE.AxesHelper(0.38));
+    const nose = new THREE.ArrowHelper(
+      new THREE.Vector3(1, 0, 0), new THREE.Vector3(0.12, 0, 0.07), 0.34, 0x67e8f9, 0.09, 0.06,
     );
-    halo.position.z = -0.022;
-    group.add(halo);
-
-    if (showAxes) {
-      group.add(new THREE.AxesHelper(0.38));
-      const nose = new THREE.ArrowHelper(
-        new THREE.Vector3(1, 0, 0), new THREE.Vector3(0.12, 0, 0.07), 0.34, 0x67e8f9, 0.09, 0.06,
-      );
-      nose.name = "nose";
-      group.add(nose);
-      for (const [axis, point, color] of [
-        ["X", [0.43, 0, 0], "#fca5a5"], ["Y", [0, 0.43, 0], "#86efac"], ["Z", [0, 0, 0.43], "#93c5fd"],
-      ]) {
-        const label = makeMarkerLabel(axis, color);
-        label.position.set(...point);
-        group.add(label);
-      }
+    nose.name = "nose";
+    drone.add(nose);
+    const labelRadius = scale > 1 ? 0.57 : 0.43;
+    for (const [axis, point, color] of [
+      ["X", [labelRadius, 0, 0], "#fca5a5"], ["Y", [0, labelRadius, 0], "#86efac"], ["Z", [0, 0, 0.43], "#93c5fd"],
+    ]) {
+      const label = makeMarkerLabel(axis, color);
+      label.position.set(...point);
+      drone.add(label);
     }
-    group.scale.setScalar(scale);
-    return { group, halo };
+
+    glowTexture ??= radialTexture([[0, 1], [0.36, 0.72], [0.65, 0.18], [1, 0]]);
+    const glow = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: glowTexture, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+    }));
+    glow.scale.set(0.42, 0.42, 1);
+    glow.visible = false;
+    const ledLight = new THREE.PointLight(0xffffff, 0, 0.7, 2);
+    ledLight.position.z = -0.025;
+    placeholder.add(glow);
+    drone.add(ledLight);
+    return { drone, placeholder, ledMaterial, glow, ledLight, armed: false, rotorSpeed: 0, rotors: [] };
+  }
+
+  function updateDroneLed(model, led) {
+    const { ledMaterial, glow, ledLight } = model;
+    model.led = led;
+    glow.visible = Boolean(led.active);
+    ledLight.intensity = led.active ? 0.85 : 0;
+    ledMaterial.emissiveIntensity = led.active ? 2.4 : 0;
+    if (led.active) {
+      ledMaterial.color.setRGB(led.r / 255, led.g / 255, led.b / 255);
+      ledMaterial.emissive.copy(ledMaterial.color);
+      glow.material.color.copy(ledMaterial.color);
+      ledLight.color.copy(ledMaterial.color);
+    } else {
+      ledMaterial.color.setHex(0x6b7280);
+      ledMaterial.emissive.setHex(0);
+    }
+  }
+
+  function attachDroneModel(model, template) {
+    const wrapper = new THREE.Group();
+    // glTF nose -Z, up +Y, right +X -> base_link forward +X, up +Z, right -Y.
+    wrapper.quaternion.set(0.5, -0.5, -0.5, 0.5);
+    wrapper.scale.copy(model.placeholder.scale);
+    wrapper.add(template.clone());
+    const strip = wrapper.getObjectByName("led_strip");
+    strip.material = strip.material.clone();
+    const guards = wrapper.getObjectByName("guards");
+    guards.material = guards.material.clone();
+    guards.material.color.multiplyScalar(0.58);
+
+    // Blade tips in clover4.glb sweep a 61 mm radius, 16 mm above the rotor pivots.
+    rotorTexture ??= radialTexture([[0, 0.1], [0.22, 0.45], [0.72, 0.85], [0.93, 1], [1, 0]]);
+    const geometry = new THREE.CircleGeometry(0.062, 40);
+    const blurMaterial = new THREE.MeshBasicMaterial({
+      map: rotorTexture, side: THREE.DoubleSide, transparent: true, depthWrite: false, opacity: 0,
+    });
+    model.rotors = [1, 1, -1, -1].map((sign, index) => {
+      const rotor = wrapper.getObjectByName(`rotor_${index}`);
+      const disc = new THREE.Mesh(geometry, blurMaterial);
+      disc.rotation.x = -Math.PI / 2;
+      disc.position.y = 0.016;
+      disc.visible = false;
+      rotor.add(disc);
+      return { rotor, sign, disc };
+    });
+
+    model.drone.add(wrapper);
+    model.drone.remove(model.placeholder);
+    strip.add(model.glow);
+    const parts = model.placeholder.children;
+    for (const geometry of new Set(parts.map((part) => part.geometry))) geometry.dispose();
+    for (const material of new Set(parts.map((part) => part.material))) material.dispose();
+    model.placeholder = null;
+    model.ledMaterial = strip.material;
+    model.blurMaterial = blurMaterial;
+    applyDroneTheme(model, themeRoot.dataset.theme === "light");
+    updateDroneLed(model, model.led || {});
+  }
+
+  async function loadDroneModels() {
+    if (!THREE.GLTFLoader) return;
+    try {
+      const { scene } = await new THREE.GLTFLoader().loadAsync("/assets/clover4.glb");
+      for (const model of [state.three, state.calibrationThree]) {
+        if (model) attachDroneModel(model, scene);
+      }
+    } catch (error) {
+      console.warn("Unable to load Clover 4 model, keeping fallback geometry", error);
+    }
   }
 
   function computeFallbackBounds({ min, max }, parameters = {}) {
@@ -977,10 +1042,7 @@ ${JSON.stringify(data.message, null, 2)}` : `${data.type}
     controls.dampingFactor = 0.08;
     controls.maxPolarAngle = Math.PI * 0.495;
 
-    scene.add(new THREE.HemisphereLight(0xf4f4f5, 0x27272a, 1.5));
-    const key = new THREE.DirectionalLight(0xffffff, 1.0);
-    key.position.set(-4, 9, 5);
-    scene.add(key);
+    const ambient = addSceneLights(scene);
 
     const gridDivisions = 32;
     const grid = new THREE.GridHelper(16, gridDivisions);
@@ -1002,9 +1064,18 @@ ${JSON.stringify(data.message, null, 2)}` : `${data.type}
     markerGroup.visible = false;
     root.add(markerGroup);
 
-    const { group: drone, halo } = buildDroneModel({ scale: 1.0, showAxes: true });
-    drone.visible = false;
-    root.add(drone);
+    const model = buildDroneModel({ scale: 1.0 });
+    model.drone.visible = false;
+    root.add(model.drone);
+
+    // The grid and map are unlit, so project the same LED falloff onto the floor.
+    const diameter = model.ledLight.distance;
+    const floorGlow = new THREE.Mesh(new THREE.PlaneGeometry(diameter, diameter),
+      new THREE.MeshBasicMaterial({ map: glowTexture, transparent: true, depthWrite: false }));
+    floorGlow.material.color = model.ledLight.color;
+    floorGlow.renderOrder = 2;
+    floorGlow.visible = false;
+    root.add(floorGlow);
 
     const rangeRay = line([[0, 0, 0], [0, 0, 1]], 0xfbbf24);
     rangeRay.visible = false;
@@ -1033,13 +1104,14 @@ ${JSON.stringify(data.message, null, 2)}` : `${data.type}
 
     state.three = {
       scene,
+      ambient,
       grid,
       gridDivisions,
       camera,
       renderer,
       controls,
-      drone,
-      halo,
+      ...model,
+      floorGlow,
       rangeRay,
       velocityArrow,
       velocityDirection: new THREE.Vector3(),
@@ -1080,34 +1152,32 @@ ${JSON.stringify(data.message, null, 2)}` : `${data.type}
     scene.background = new THREE.Color();
     const root = rosSceneRoot(scene);
     const camera = new THREE.PerspectiveCamera(40, 1, 0.05, 40);
-    camera.position.set(1.35, 1.15, 1.65);
+    camera.position.set(0.92, 0.99, 1.14);
     camera.lookAt(0, 0, 0);
     const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, powerPreference: "low-power" });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
     renderer.outputEncoding = THREE.sRGBEncoding;
     container.append(renderer.domElement);
 
-    scene.add(new THREE.HemisphereLight(0xf4f4f5, 0x27272a, 1.5));
-    const key = new THREE.DirectionalLight(0xffffff, 1.0);
-    key.position.set(-3, 7, 4);
-    scene.add(key);
+    const ambient = addSceneLights(scene);
 
     const horizon = new THREE.Mesh(
-      new THREE.RingGeometry(0.56, 0.57, 72),
+      new THREE.RingGeometry(0.49, 0.50, 72),
       new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, transparent: true, opacity: 0.7 }),
     );
     horizon.position.z = -0.12;
     root.add(horizon);
 
-    const { group: drone } = buildDroneModel({ scale: 1.45, showAxes: true });
-    root.add(drone);
+    const model = buildDroneModel({ scale: 1.85 });
+    root.add(model.drone);
 
     state.calibrationThree = {
       scene,
+      ambient,
       horizon,
       camera,
       renderer,
-      drone,
+      ...model,
     };
     byId("calibration-scene-message").classList.add("hidden");
     resizeCalibrationScene();
@@ -1119,6 +1189,7 @@ ${JSON.stringify(data.message, null, 2)}` : `${data.type}
     const box = byId("calibration-scene-container").getBoundingClientRect();
     if (box.width < 5 || box.height < 5) return;
     camera.aspect = box.width / box.height;
+    camera.zoom = Math.min(1, camera.aspect);
     camera.updateProjectionMatrix();
     renderer.setSize(box.width, box.height, false);
   }
@@ -1246,6 +1317,7 @@ ${JSON.stringify(data.message, null, 2)}` : `${data.type}
       socket?.close();
       return;
     }
+    droneLoad ??= loadDroneModels();
     if (poseStream.socket && poseStream.socketPage !== page) {
       const socket = poseStream.socket;
       poseStream.socket = poseStream.pending = null;
@@ -1311,20 +1383,21 @@ ${JSON.stringify(data.message, null, 2)}` : `${data.type}
     const viewChanged = page !== poseStream.page;
     poseStream.page = page;
     if (state.telemetry && (pending || viewChanged)) {
+      state.telemetry.armed ??= state.status?.fcu?.armed;
       updateScene(resolveSceneSample(state.telemetry, THREE, state.markerFrame), page);
     }
-    const alpha = 1 - Math.exp(-Math.min(60, now - poseStream.lastFrame) / 130);
+    const dt = THREE.MathUtils.clamp((now - poseStream.lastFrame) / 1000, 0, 0.06);
     poseStream.lastFrame = now;
 
     if (page === "visualization" && state.three) {
       const { controls, renderer, scene, camera } = state.three;
-      smoothDrone(state.three, alpha);
+      smoothDrone(state.three, dt);
       controls.update();
       renderer.render(scene, camera);
     } else if (page === "calibration" && state.calibrationThree) {
       const model = state.calibrationThree;
       const { renderer, scene, camera } = model;
-      smoothDrone(model, alpha);
+      smoothDrone(model, dt);
       if (now - poseStream.lastReadout >= 120) {
         poseStream.lastReadout = now;
         const fresh = now - poseStream.lastSample < 2400 && model.attitudeValid;
@@ -1341,9 +1414,29 @@ ${JSON.stringify(data.message, null, 2)}` : `${data.type}
     poseStream.animation = requestAnimationFrame(drawPoseView);
   }
 
-  function smoothDrone(model, alpha) {
+  function smoothDrone(model, dt) {
+    const alpha = 1 - Math.exp(-dt / 0.13);
     if (model.goalPosition) model.drone.position.lerp(model.goalPosition, alpha);
     if (model.goalRotation) model.drone.quaternion.slerp(model.goalRotation, alpha);
+
+    const { floorGlow, drone, ledLight } = model;
+    if (floorGlow) {
+      const { x, y, z } = drone.position;
+      floorGlow.visible = drone.visible && ledLight.intensity > 0 && Math.abs(z) < ledLight.distance;
+      if (floorGlow.visible) {
+        floorGlow.position.set(x, y, 0);
+        floorGlow.material.opacity = 0.32 * ledLight.intensity * (1 - Math.abs(z) / ledLight.distance) ** ledLight.decay;
+      }
+    }
+
+    if (!model.rotors.length || (!model.armed && !model.rotorSpeed)) return;
+    const maxSpeed = 35;
+    model.rotorSpeed = THREE.MathUtils.clamp(model.rotorSpeed + dt * (model.armed ? 80 : -55), 0, maxSpeed);
+    model.blurMaterial.opacity = 0.28 * model.rotorSpeed / maxSpeed;
+    for (const { rotor, sign, disc } of model.rotors) {
+      rotor.rotation.y += dt * model.rotorSpeed * sign;
+      disc.visible = model.rotorSpeed > 0;
+    }
   }
 
   function setVerticalLine(line, point) {
@@ -1356,8 +1449,12 @@ ${JSON.stringify(data.message, null, 2)}` : `${data.type}
 
   function updateScene(data, page) {
     const degrees = (angle) => `${THREE.MathUtils.radToDeg(angle).toFixed(1)}°`;
+    const model = page === "calibration" ? state.calibrationThree : state.three;
+    if (model) {
+      model.armed = data.armed;
+      updateDroneLed(model, data.led);
+    }
     if (page === "calibration") {
-      const model = state.calibrationThree;
       if (!model) return;
       model.attitudeValid = Boolean(data.local_attitude);
       if (model.attitudeValid) {
@@ -1369,9 +1466,10 @@ ${JSON.stringify(data.message, null, 2)}` : `${data.type}
       return;
     }
 
-    const { mode, position, quaternion, velocity, range_m, range_ray, target, led } = data;
+    const { mode, position, quaternion, velocity, range_m, range_ray, target } = data;
     const aruco = mode === "aruco";
     byId("scene-mode").textContent = aruco ? "ArUco Map" : "Optical Flow (XY зафиксирован)";
+    byId("scene-motors").textContent = data.armed ? "Вкл" : "Выкл";
     byId("scene-position").textContent = position ? position.map((value) => value.toFixed(2)).join(" / ") : "—";
     byId("scene-range").textContent = range_m === null ? "—" : `${range_m.toFixed(2)} м`;
     byId("scene-velocity").textContent = velocity ? `${velocity[0].toFixed(2)} / ${velocity[1].toFixed(2)}` : "—";
@@ -1382,7 +1480,7 @@ ${JSON.stringify(data.message, null, 2)}` : `${data.type}
     const message = byId("scene-message");
     message.textContent = aruco ? "Ожидание позы относительно карты ArUco" : "Ожидание телеметрии";
     message.classList.toggle("hidden", Boolean(position));
-    const { drone, halo, rangeRay, velocityArrow, velocityDirection, targetDot, targetGround, targetDrop,
+    const { drone, rangeRay, velocityArrow, velocityDirection, targetDot, targetGround, targetDrop,
       markerGroup, floorMapGroup } = state.three;
     if (state.three.mode !== mode) {
       state.three.mode = mode;
@@ -1403,10 +1501,6 @@ ${JSON.stringify(data.message, null, 2)}` : `${data.type}
         drone.quaternion.copy(state.three.goalRotation);
       } else state.three.goalRotation.copy(readoutQuaternion);
     }
-
-    if (led.active) halo.material.color.setRGB(led.r / 255, led.g / 255, led.b / 255);
-    else halo.material.color.set(0x52525b);
-    halo.material.opacity = led.active ? 0.95 : 0.4;
 
     const speed = velocity ? Math.hypot(...velocity) : 0;
     velocityArrow.visible = speed > 0.05;

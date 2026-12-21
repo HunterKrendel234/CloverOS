@@ -16,7 +16,7 @@
     const lastVelocity = recent(sample.velocity?.received_at) ? sample.velocity : null;
     const velocityVector = lastVelocity && [lastVelocity.vx, lastVelocity.vy, lastVelocity.vz];
     const base = {
-      mode, local_attitude: attitude || null, led: sample.led || {}, range_m: rangeM,
+      mode, local_attitude: attitude || null, led: sample.led || {}, armed: Boolean(sample.armed), range_m: rangeM,
       position: null, quaternion: null, velocity: null, range_ray: null, target: null,
     };
     if (!sample.tf) return base;

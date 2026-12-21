@@ -6,9 +6,15 @@ const vm = require("node:vm");
 const root = path.join(__dirname, "../www");
 const html = fs.readFileSync(path.join(root, "index.html"), "utf8");
 const urls = [...html.matchAll(/<script[^>]+src="([^"]+)"/g)].map((match) => match[1]);
-assert.equal(urls.length, 4);
+assert.equal(urls.length, 5);
+assert.equal(urls[2], "/vendor/GLTFLoader.js");
 assert.match(html, /<a class="nav-item" data-page="terminal" href="#terminal">/);
-const browser = vm.createContext({ console });
+const glb = fs.readFileSync(path.join(root, "assets/clover4.glb"));
+assert.equal(glb.toString("ascii", 0, 4), "glTF");
+assert.equal(glb.readUInt32LE(4), 2);
+assert.equal(glb.readUInt32LE(8), glb.length);
+assert(glb.length <= 1024 * 1024, "Clover 4 must fit within 1 MiB");
+const browser = vm.createContext({ console, self: { URL }, Blob, TextDecoder });
 for (const url of urls) {
   assert.match(url, /^\/(vendor|assets)\//);
   const source = fs.readFileSync(path.join(root, url.split("?")[0]), "utf8");
@@ -17,7 +23,9 @@ for (const url of urls) {
   }
 }
 assert.equal(typeof browser.THREE.WebGLRenderer, "function");
+assert.equal(browser.THREE.REVISION, "128", "Keep both classic loaders aligned with Three.js");
 assert.equal(typeof browser.THREE.OrbitControls, "function");
+assert.equal(typeof browser.THREE.GLTFLoader, "function");
 
 // Run the pose handlers and the actual scene geometry with bundled Three.js.
 let activePage = "page-visualization";
@@ -40,16 +48,22 @@ Object.assign(browser, {
   window: { THREE: browser.THREE, addEventListener: noop },
   document: {
     hidden: false,
+    documentElement: { dataset: {} },
+    querySelector: () => ({}),
     getElementById(id) {
       if (!elements.has(id)) elements.set(id, {
         classList: { contains: () => id === activePage, add: noop, remove: noop, toggle: noop },
-        append: noop,
+        append: noop, setAttribute: noop,
         getBoundingClientRect: () => ({ width: 800, height: 600 }),
       });
       return elements.get(id);
     },
-    createElement: () => ({ getContext: () => ({ clearRect: noop, strokeText: noop, fillText: noop }) }),
+    createElement: () => ({ getContext: () => ({
+      clearRect: noop, strokeText: noop, fillText: noop, fillRect: noop,
+      createRadialGradient: () => ({ addColorStop: noop }),
+    }) }),
   },
+  getComputedStyle: () => ({ getPropertyValue: () => "#333333" }),
   location: { protocol: "http:", host: "clover" },
   WebSocket: TestWebSocket,
   requestAnimationFrame: () => 1,
@@ -67,11 +81,12 @@ THREE.WebGLRenderer = class {
 const app = fs.readFileSync(path.join(root, "assets/app.js"), "utf8");
 assert.doesNotMatch(app, /terminal\.removeAttribute\("src"\)/);
 // Expose the private handlers before unrelated page initialization.
-const poseTestApp = app.replace("  const themeKey =", `
+const poseTestApp = app.replace("  themeToggle.addEventListener", `
   globalThis.poseTest = { state, rosSceneRoot, initScene, initCalibrationScene,
-    renderMap3d, connectPoseSocket, drawPoseView, syncPoseView };
+    renderMap3d, connectPoseSocket, drawPoseView, syncPoseView, applyTheme,
+    get ready() { return droneLoad; } };
   return;
-  const themeKey =`);
+  themeToggle.addEventListener`);
 vm.runInContext(poseTestApp, browser, { filename: "assets/app.js" });
 const { state, rosSceneRoot, initScene, initCalibrationScene,
   renderMap3d, connectPoseSocket, drawPoseView, syncPoseView } = browser.poseTest;
@@ -216,6 +231,135 @@ assert.equal(markerGroup.visible, false);
 browser.document.hidden = true;
 syncPoseView();
 assert.notEqual(poseSocket.readyState, TestWebSocket.OPEN, "Hiding the tab stops telemetry and rendering");
+
+function checkDroneGeometry(model, scale) {
+  model.scene.updateMatrixWorld(true);
+  const { drone } = model;
+  const base = drone.getObjectByName("base_link");
+  assert(base, "The GLB replaced the placeholder");
+  assert.equal(drone.getObjectByName("nose").parent, drone);
+  assert(drone.children.some((node) => node instanceof THREE.AxesHelper));
+  const bodyPoint = (point) => drone.worldToLocal(base.localToWorld(vector(point)));
+  assertVector(bodyPoint([0, 0, 0]), [0, 0, 0], "base_link pivot");
+  assertVector(bodyPoint([0, 0, -1]), [scale, 0, 0], "glTF nose maps to ROS forward");
+  assertVector(bodyPoint([0, 1, 0]), [0, 0, scale], "glTF up maps to ROS up");
+  assertVector(bodyPoint([1, 0, 0]), [0, -scale, 0], "glTF right maps to ROS right");
+  const guards = base.getObjectByName("guards").geometry.boundingBox;
+  assert(Math.abs(guards.max.x - guards.min.x - 0.355) < 0.001);
+}
+
+function checkLed(model, led) {
+  const strip = model.drone.getObjectByName("led_strip");
+  const { material } = strip;
+  const { glow, ledLight } = model;
+  assert(material.isMeshStandardMaterial);
+  assert(glow.isSprite && glow.parent === strip);
+  assert.equal(glow.material.blending, THREE.AdditiveBlending);
+  assert.equal(glow.material.depthWrite, false);
+  assert.equal(glow.visible, led.active);
+  assert(ledLight.isPointLight && ledLight.distance === 0.7 && ledLight.decay === 2);
+  assert.equal(material.emissiveIntensity, led.active ? 2.4 : 0);
+  if (led.active) {
+    const color = new THREE.Color(led.r / 255, led.g / 255, led.b / 255);
+    for (const actual of [material.color, material.emissive, glow.material.color, ledLight.color]) {
+      assert(actual.equals(color));
+    }
+    assert(ledLight.intensity > 0);
+  } else {
+    assert.equal(material.color.getHex(), 0x6b7280);
+    assert.equal(material.emissive.getHex(), 0);
+    assert.equal(ledLight.intensity, 0);
+  }
+}
+
+async function checkDroneModels() {
+  // Use the real loader and embedded geometry. Only network I/O and JPEG decoding are stubbed.
+  const requests = [];
+  THREE.FileLoader.prototype.load = (url, ready) => {
+    requests.push(url);
+    ready(glb.buffer.slice(glb.byteOffset, glb.byteOffset + glb.length));
+  };
+  const { three, calibrationThree } = state;
+  const placeholders = [three.placeholder, calibrationThree.placeholder];
+  const green = { active: true, r: 0, g: 255, b: 84 };
+  const off = { active: false };
+  browser.document.hidden = false;
+  syncPoseView();
+  receivePose(1, { led: green });
+  draw();
+  assert(placeholders.every((node) => node.parent), "Show the fallback while loading");
+  await browser.poseTest.ready;
+  assert(placeholders.every((node) => !node.parent));
+  checkDroneGeometry(three, 1);
+  checkDroneGeometry(calibrationThree, 1.85);
+  assert.notEqual(three.ledMaterial, calibrationThree.ledMaterial);
+  assert.notEqual(three.blurMaterial, calibrationThree.blurMaterial);
+  assert.equal(three.blurMaterial.map, calibrationThree.blurMaterial.map);
+  checkLed(three, green);
+  assert.equal(three.floorGlow.visible, false, "The light cannot reach the floor at 1 m");
+  checkLed(calibrationThree, off);
+  browser.poseTest.applyTheme("dark");
+  const darkOpacity = three.glow.material.opacity;
+  browser.poseTest.applyTheme("light");
+  assert(three.glow.material.opacity > 0 && three.glow.material.opacity < darkOpacity);
+  assert.equal(calibrationThree.glow.material.opacity, three.glow.material.opacity);
+
+  for (const model of [three, calibrationThree]) {
+    const calibration = model === calibrationThree;
+    activePage = calibration ? "page-calibration" : "page-visualization";
+    syncPoseView();
+    const rotors = [0, 1, 2, 3].map((i) => model.drone.getObjectByName(`rotor_${i}`));
+    const discs = rotors.map((rotor) => rotor.children.find((child) => child.geometry?.type === "CircleGeometry"));
+    for (const disc of discs) {
+      assert.equal(disc.material.opacity, 0);
+      assert.equal(disc.material.depthWrite, false);
+      assert.equal(disc.material.map, discs[0].material.map);
+    }
+    const sample = calibration ? { tf: undefined, rangefinder: undefined } : {
+      rangefinder: { range_m: 0.1, valid: true, enabled: true, last_received: 100 },
+    };
+    const orange = { active: true, r: 255, g: 100, b: 0 };
+    receivePose(2, { ...sample, armed: true, led: orange });
+    time += 5000;
+    draw();
+    assert(model.rotorSpeed > 0 && model.rotorSpeed < 35, "Clamp dt after a long pause");
+    assert(discs[0].material.opacity > 0 && discs[0].material.opacity < 0.28);
+    draw(15);
+    checkLed(model, orange);
+    checkLed(calibration ? three : calibrationThree, off);
+    if (!calibration) {
+      assert.equal(elements.get("scene-motors").textContent, "Вкл");
+      assert(three.floorGlow.visible && three.floorGlow.material.opacity > 0);
+    }
+    assert.equal(model.rotorSpeed, 35);
+    for (const [i, rotor] of rotors.entries()) {
+      assert.equal(Math.sign(rotor.rotation.y), i < 2 ? 1 : -1, rotor.name);
+      assert(discs[i].visible && Math.abs(discs[i].material.opacity - 0.28) < 1e-6);
+    }
+    state.status = { fcu: { armed: true } };
+    receivePose(3, { ...sample, armed: false, led: off });
+    draw();
+    assert(model.rotorSpeed > 0 && model.rotorSpeed < 35);
+    draw(15);
+    checkLed(model, off);
+    assert.equal(three.floorGlow.visible, false);
+    if (!calibration) assert.equal(elements.get("scene-motors").textContent, "Выкл");
+    assert.equal(model.rotorSpeed, 0);
+    assert(discs.every((disc) => !disc.visible && disc.material.opacity === 0));
+    const angles = rotors.map((rotor) => rotor.rotation.y);
+    draw(5);
+    assert.deepEqual(rotors.map((rotor) => rotor.rotation.y), angles);
+  }
+  receivePose(4, { tf: undefined });
+  draw();
+  assert(calibrationThree.armed, "Use FCU status when an old sample omits armed");
+  assert.deepEqual(requests, ["/assets/clover4.glb"]);
+}
+
+checkDroneModels().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
 
 // Verify new ROS 2 offline docs assets & search index
 const docsRoot = path.join(root, "docs-new");
