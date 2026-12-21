@@ -87,5 +87,13 @@ target_include_directories(simple_offboard PRIVATE ${GeographicLib_INCLUDE_DIRS}
 target_link_libraries(simple_offboard ${GeographicLib_LIBRARIES})
 install(TARGETS simple_offboard DESTINATION lib/${PROJECT_NAME})
 
+if(BUILD_TESTING)
+  find_package(ament_cmake_ros REQUIRED)
+  ament_add_ros_isolated_pytest_test(navigate_target test/test_navigate_target.py
+    ENV "SIMPLE_OFFBOARD_EXECUTABLE=$<TARGET_FILE:simple_offboard>"
+    TIMEOUT 90
+  )
+endif()
+
 ament_export_dependencies(cv_bridge rclcpp rclcpp_components sensor_msgs std_msgs)
 ament_package()

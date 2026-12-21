@@ -155,7 +155,13 @@ public:
     telemetry_service_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
     rclcpp::SubscriptionOptions subscription_options;
     subscription_options.callback_group = telemetry_group_;
-    transform_listener_ = std::make_shared<tf2_ros::TransformListener>(tf_buffer_, this, true);
+    // We insert our only static TF (navigate_target) directly. A delayed echo of the
+    // previous command must not overwrite it. Keep dynamic loopback for body.
+    auto static_options = tf2_ros::detail::get_default_transform_listener_static_sub_options();
+    static_options.ignore_local_publications = true;
+    transform_listener_ = std::make_shared<tf2_ros::TransformListener>(
+      tf_buffer_, this, true, tf2_ros::DynamicListenerQoS(), tf2_ros::StaticListenerQoS(),
+      tf2_ros::detail::get_default_transform_listener_sub_options(), static_options);
 
     state_sub_ = create_subscription<mavros_msgs::msg::State>(
       topic("state"), rclcpp::SensorDataQoS(),
@@ -324,6 +330,41 @@ private:
     return tf_buffer_.canTransform(target, source, stamp, tf_timeout(timeout));
   }
 
+  bool fresh_transform(const std_msgs::msg::Header & header) const
+  {
+    // A latest lookup through only static transforms has a zero stamp.
+    return (header.stamp.sec == 0 && header.stamp.nanosec == 0) ||
+           !timed_out(header, local_position_timeout_);
+  }
+
+  TransformStamped lookup_setpoint_transform(
+    const std::string & target, const std::string & source, const rclcpp::Time & stamp,
+    const rclcpp::Duration & timeout = rclcpp::Duration(0, 0)) const
+  {
+    if (tf_buffer_.canTransform(target, source, stamp)) {
+      return tf_buffer_.lookupTransform(target, source, stamp);
+    }
+
+    // MAVROS poses can trail now(). Wait only for a missing chain, never for it
+    // to catch up to the command timestamp when a fresh sample already exists.
+    const rclcpp::Time latest(0, 0, get_clock()->get_clock_type());
+    const auto transform = tf_buffer_.lookupTransform(target, source, latest, timeout);
+    if (!fresh_transform(transform.header)) {
+      throw tf2::ExtrapolationException("Stale transform from " + source + " to " + target);
+    }
+    return transform;
+  }
+
+  template<typename StampedT>
+  StampedT transform_setpoint(const StampedT & input, const std::string & target) const
+  {
+    const rclcpp::Time stamp(input.header.stamp, get_clock()->get_clock_type());
+    const auto transform = lookup_setpoint_transform(target, input.header.frame_id, stamp);
+    StampedT output;
+    tf2::doTransform(input, output, transform);
+    return output;
+  }
+
   void handle_state(const mavros_msgs::msg::State & state)
   {
     std::lock_guard<std::mutex> control_lock(control_mutex_);
@@ -431,11 +472,6 @@ private:
       response.mode = state.mode;
     }
 
-    const auto fresh_transform = [this](const std_msgs::msg::Header & header) {
-        // A latest lookup through only static transforms has a zero stamp.
-        return (header.stamp.sec == 0 && header.stamp.nanosec == 0) ||
-               !timed_out(header, local_position_timeout_);
-      };
     try {
       if (!tf_buffer_.canTransform(frame_id, fcu_frame_, latest)) {
         wait_transform(frame_id, fcu_frame_, latest, telemetry_transform_timeout_);
@@ -659,11 +695,9 @@ private:
     target_tf_.transform.translation.y = single ? setpoint_position_.point.y : point.y;
     target_tf_.transform.translation.z = single ? setpoint_altitude_.point.z : point.z;
     target_tf_.transform.rotation = tf2::toMsg(q);
-    if (single) {
-      static_broadcaster_->sendTransform(target_tf_);
-    } else {
-      transform_broadcaster_->sendTransform(target_tf_);
-    }
+    // The very next get_telemetry call can run as soon as the command returns.
+    tf_buffer_.setTransform(target_tf_, "simple_offboard", true);
+    static_broadcaster_->sendTransform(target_tf_);
   }
 
   static bool is_position_control(SetpointType type)
@@ -681,7 +715,7 @@ private:
     tf2::Quaternion q;
     q.setRPY(0.0, 0.0, yaw);
     quaternion.quaternion = tf2::toMsg(q);
-    return static_cast<float>(tf2::getYaw(tf_buffer_.transform(quaternion, target, 50ms).quaternion));
+    return static_cast<float>(tf2::getYaw(transform_setpoint(quaternion, target).quaternion));
   }
 
   void publish(const rclcpp::Time & stamp)
@@ -703,20 +737,20 @@ private:
     if (position_control) {
       setpoint_position_.header.stamp = setpoint_altitude_.header.stamp = stamp;
       transform([&] {
-        const auto xy = tf_buffer_.transform(setpoint_position_, local_frame_, 50ms);
+        const auto xy = transform_setpoint(setpoint_position_, local_frame_);
         setpoint_pose_local_.header = xy.header;
         setpoint_pose_local_.pose.position.x = xy.point.x;
         setpoint_pose_local_.pose.position.y = xy.point.y;
       });
       transform([&] {
         setpoint_pose_local_.pose.position.z =
-          tf_buffer_.transform(setpoint_altitude_, local_frame_, 50ms).point.z;
+          transform_setpoint(setpoint_altitude_, local_frame_).point.z;
       });
     }
     if (setpoint_type_ == VELOCITY) {
       setpoint_velocity_.header.stamp = stamp;
       transform([&] {
-        setpoint_velocity_local_ = tf_buffer_.transform(setpoint_velocity_, local_frame_, 50ms);
+        setpoint_velocity_local_ = transform_setpoint(setpoint_velocity_, local_frame_);
       });
     }
     if (yaw_type_ == YAW_ANGLE) {
@@ -982,21 +1016,17 @@ private:
         }
       }
 
-      if (std::isfinite(x) || std::isfinite(y) || std::isfinite(z) ||
+      if (request_type == NAVIGATE_GLOBAL || std::isfinite(x) || std::isfinite(y) || std::isfinite(z) ||
         std::isfinite(vx) || std::isfinite(vy) || std::isfinite(vz) || std::isfinite(yaw))
       {
-        if (!wait_transform(reference_frame, frame_id, stamp, transform_timeout_)) {
-          throw std::runtime_error("Can't transform from " + frame_id + " to " + reference_frame);
-        }
-        if (!wait_transform(local_frame_, reference_frame, stamp, transform_timeout_)) {
-          throw std::runtime_error("Can't transform from " + reference_frame + " to " + local_frame_);
-        }
+        lookup_setpoint_transform(reference_frame, frame_id, stamp, transform_timeout_);
+        lookup_setpoint_transform(local_frame_, reference_frame, stamp, transform_timeout_);
       }
 
       if (request_type == NAVIGATE_GLOBAL) {
         auto pose_local = global_to_local(latitude, longitude);
         pose_local.header.stamp = stamp;
-        const auto xy_in_request_frame = tf_buffer_.transform(pose_local, frame_id);
+        const auto xy_in_request_frame = transform_setpoint(pose_local, frame_id);
         x = static_cast<float>(xy_in_request_frame.pose.position.x);
         y = static_cast<float>(xy_in_request_frame.pose.position.y);
       }
@@ -1037,7 +1067,7 @@ private:
         desired.point.x = safe(x);
         desired.point.y = safe(y);
         desired.point.z = safe(z);
-        desired = tf_buffer_.transform(desired, reference_frame);
+        desired = transform_setpoint(desired, reference_frame);
         if (std::isfinite(x) && std::isfinite(y)) {
           next_position = desired;
         } else if (next_position.header.frame_id.empty()) {
@@ -1059,7 +1089,7 @@ private:
         desired.vector.x = safe(vx);
         desired.vector.y = safe(vy);
         desired.vector.z = safe(vz);
-        desired = tf_buffer_.transform(desired, reference_frame);
+        desired = transform_setpoint(desired, reference_frame);
         next_velocity.header = desired.header;
         if (std::isfinite(vx) && std::isfinite(vy)) {
           next_velocity.vector.x = desired.vector.x;
