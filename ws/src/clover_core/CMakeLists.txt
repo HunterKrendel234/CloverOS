@@ -93,6 +93,9 @@ if(BUILD_TESTING)
     ENV "SIMPLE_OFFBOARD_EXECUTABLE=$<TARGET_FILE:simple_offboard>"
     TIMEOUT 90
   )
+  ament_add_ros_isolated_pytest_test(vpe_publisher test/test_vpe_publisher.py
+    TIMEOUT 120
+  )
 endif()
 
 ament_export_dependencies(cv_bridge rclcpp rclcpp_components sensor_msgs std_msgs)

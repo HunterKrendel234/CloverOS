@@ -2,7 +2,9 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <memory>
+#include <numbers>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -36,8 +38,28 @@ public:
     offset_frame_id_ = declare_parameter<std::string>("offset_frame_id", "");
     local_frame_id_ = declare_parameter<std::string>("local_frame", "map");
     child_frame_id_ = declare_parameter<std::string>("child_frame", "base_link");
-    offset_timeout_ = rclcpp::Duration::from_seconds(
-      declare_parameter<double>("offset_timeout", 3.0));
+    const auto offset_timeout = declare_parameter<double>("offset_timeout", 3.0);
+    offset_init_samples_ = declare_parameter<int64_t>("offset_init_samples", 3);
+    offset_init_max_jump_ = declare_parameter<double>("offset_init_max_jump", 0.35);
+    offset_init_max_yaw_jump_ = declare_parameter<double>("offset_init_max_yaw_jump", 0.35);
+    offset_init_max_gap_ = declare_parameter<double>("offset_init_max_gap", 0.5);
+    max_pose_jump_ = declare_parameter<double>("max_pose_jump", 0.5);
+    max_jump_speed_ = declare_parameter<double>("max_jump_speed", 5.0);
+    if (offset_init_samples_ < 1 ||
+      !std::isfinite(offset_timeout) || offset_timeout <= 0.0 ||
+      !std::isfinite(offset_init_max_jump_) || offset_init_max_jump_ <= 0.0 ||
+      !std::isfinite(offset_init_max_yaw_jump_) || offset_init_max_yaw_jump_ <= 0.0 ||
+      !std::isfinite(offset_init_max_gap_) || offset_init_max_gap_ <= 0.0)
+    {
+      throw std::invalid_argument(
+        "Offset timeout and initialization parameters must be finite and positive");
+    }
+    if (!std::isfinite(max_pose_jump_) || max_pose_jump_ < 0.0 ||
+      !std::isfinite(max_jump_speed_) || max_jump_speed_ < 0.0)
+    {
+      throw std::invalid_argument("Pose jump and speed limits must be finite and nonnegative");
+    }
+    offset_timeout_ = rclcpp::Duration::from_seconds(offset_timeout);
     const bool force_init = declare_parameter<bool>(
       "force_init", declare_parameter<bool>("publish_zero", false));
     timeout_ = declare_parameter<double>("force_init_timeout", 5.0);
@@ -88,6 +110,7 @@ public:
       [this](const std_srvs::srv::Trigger::Request::SharedPtr,
         std_srvs::srv::Trigger::Response::SharedPtr response) {
         reset_ = true;
+        clear_pending();
         response->success = true;
       });
     if (force_init) {
@@ -102,6 +125,102 @@ public:
 private:
   using Pose = geometry_msgs::msg::PoseStamped;
   using PoseCov = geometry_msgs::msg::PoseWithCovarianceStamped;
+  using RawPose = geometry_msgs::msg::Pose;
+
+  static bool valid_pose(const RawPose & raw)
+  {
+    const auto & p = raw.position;
+    const auto & q = raw.orientation;
+    const double norm_sq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+    return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z) &&
+           std::isfinite(norm_sq) && norm_sq > 0.0;
+  }
+
+  static double distance(const RawPose & a, const RawPose & b)
+  {
+    return std::hypot(
+      a.position.x - b.position.x, a.position.y - b.position.y, a.position.z - b.position.z);
+  }
+
+  void clear_pending()
+  {
+    pending_count_ = 0;
+    pending_stamp_.reset();
+  }
+
+  bool confirm_offset(const RawPose & raw, const rclcpp::Time & stamp)
+  {
+    if (offset_init_samples_ <= 1) {
+      return true;
+    }
+    if (pending_stamp_) {
+      const double gap = (stamp - *pending_stamp_).seconds();
+      const double jump = distance(raw, pending_raw_pose_);
+      const double yaw_jump = std::abs(std::remainder(
+        tf2::getYaw(raw.orientation) - tf2::getYaw(pending_raw_pose_.orientation),
+        2.0 * std::numbers::pi));
+      if (gap < 0.0 || gap > offset_init_max_gap_ || jump > offset_init_max_jump_ ||
+        yaw_jump > offset_init_max_yaw_jump_)
+      {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+          "Restarting VPE offset confirmation (gap %.3f s, jump %.3f m, yaw %.3f rad)",
+          gap, jump, yaw_jump);
+        clear_pending();
+      }
+    }
+    pending_raw_pose_ = raw;
+    pending_stamp_ = stamp;
+    ++pending_count_;
+    return pending_count_ >= offset_init_samples_;
+  }
+
+  void lock_offset(const RawPose & raw, const rclcpp::Time & stamp, const rclcpp::Duration & wait)
+  {
+    if (!frame_id_.empty()) {
+      offset_ = tf_buffer_.lookupTransform(local_frame_id_, frame_id_, stamp, wait);
+    } else {
+      offset_ = tf_buffer_.lookupTransform(local_frame_id_, child_frame_id_, stamp, wait);
+      tf2::Transform local, vision;
+      tf2::fromMsg(offset_.transform, local);
+      tf2::fromMsg(raw, vision);
+      tf2::Quaternion yaw;
+      yaw.setRPY(0, 0, tf2::getYaw(local.getRotation()));
+      local.setRotation(yaw);
+      offset_.transform = tf2::toMsg(vision.inverseTimes(local));
+      offset_.header.stamp = stamp;
+    }
+    offset_.child_frame_id = offset_frame_id_;
+    static_transform_broadcaster_->sendTransform(offset_);
+    reset_ = false;
+    clear_pending();
+    const auto & t = offset_.transform.translation;
+    RCLCPP_INFO(get_logger(), "Locked VPE offset %s -> %s: (%.3f, %.3f, %.3f) m, yaw %.3f rad",
+      local_frame_id_.c_str(), offset_frame_id_.c_str(), t.x, t.y, t.z,
+      tf2::getYaw(offset_.transform.rotation));
+  }
+
+  bool reject_jump(const RawPose & raw, const rclcpp::Time & stamp)
+  {
+    if (!vpe_stamp_ || max_pose_jump_ == 0.0) {
+      return false;
+    }
+    const double dt = (stamp - *vpe_stamp_).seconds();
+    if (dt < 0.0) {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "Dropping out-of-order VPE pose");
+      return true;
+    }
+    if (dt > offset_timeout_.seconds()) {
+      return false;
+    }
+    const double jump = distance(raw, last_raw_pose_);
+    const double limit = max_pose_jump_ + max_jump_speed_ * dt;
+    if (jump > limit) {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+        "Dropping VPE jump of %.3f m in %.3f s (limit %.3f m)", jump, dt, limit);
+      return true;
+    }
+    return false;
+  }
 
   void publish_estimate(const geometry_msgs::msg::PoseStamped & pose)
   {
@@ -146,41 +265,44 @@ private:
     const rclcpp::Time stamp(header.stamp);
     const auto wait = rclcpp::Duration::from_seconds(0.02);
     try {
-      Pose vpe;
+      RawPose raw;
       if (frame_id_.empty()) {
-        vpe.pose = pose;
+        raw = pose;
       } else {
         const auto tf = tf_buffer_.lookupTransform(frame_id_, child_frame_id_, stamp, wait);
-        vpe.pose.position.x = tf.transform.translation.x;
-        vpe.pose.position.y = tf.transform.translation.y;
-        vpe.pose.position.z = tf.transform.translation.z;
-        vpe.pose.orientation = tf.transform.rotation;
+        raw.position.x = tf.transform.translation.x;
+        raw.position.y = tf.transform.translation.y;
+        raw.position.z = tf.transform.translation.z;
+        raw.orientation = tf.transform.rotation;
       }
-      if (!offset_frame_id_.empty()) {
-        if (reset_ || !vpe_stamp_ || stamp - *vpe_stamp_ > offset_timeout_) {
-          if (!frame_id_.empty()) {
-            offset_ = tf_buffer_.lookupTransform(local_frame_id_, frame_id_, stamp, wait);
-          } else {
-            offset_ = tf_buffer_.lookupTransform(local_frame_id_, child_frame_id_, stamp, wait);
-            tf2::Transform local, vision;
-            tf2::fromMsg(offset_.transform, local);
-            tf2::fromMsg(vpe.pose, vision);
-            tf2::Quaternion yaw;
-            yaw.setRPY(0, 0, tf2::getYaw(local.getRotation()));
-            local.setRotation(yaw);
-            offset_.transform = tf2::toMsg(vision.inverseTimes(local));
-            offset_.header.stamp = stamp;
-          }
-          offset_.child_frame_id = offset_frame_id_;
-          static_transform_broadcaster_->sendTransform(offset_);
-          reset_ = false;
+      if (!valid_pose(raw)) {
+        clear_pending();
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "Dropping invalid raw VPE pose");
+        return;
+      }
+      // Keep re-locking after a timeout even if the next candidate arrives out of order.
+      if (!offset_frame_id_.empty() &&
+        (reset_ || !vpe_stamp_ || stamp - *vpe_stamp_ > offset_timeout_))
+      {
+        reset_ = true;
+        if (!confirm_offset(raw, stamp)) {
+          return;
         }
-        tf2::doTransform(vpe.pose, vpe.pose, offset_);
+        lock_offset(raw, stamp, wait);
+      } else if (reject_jump(raw, stamp)) {
+        return;
+      }
+      Pose vpe;
+      if (offset_frame_id_.empty()) {
+        vpe.pose = raw;
+      } else {
+        tf2::doTransform(raw, vpe.pose, offset_);
       }
       vpe.header.frame_id = local_frame_id_;
       vpe.header.stamp = stamp;
       publish_estimate(vpe);
       vpe_stamp_ = stamp;
+      last_raw_pose_ = raw;
     } catch (const tf2::TransformException & error) {
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "%s", error.what());
     }
@@ -188,6 +310,11 @@ private:
 
   std::string frame_id_, offset_frame_id_, local_frame_id_, child_frame_id_;
   rclcpp::Duration offset_timeout_{0, 0};
+  int64_t offset_init_samples_, pending_count_{0};
+  double offset_init_max_jump_, offset_init_max_yaw_jump_, offset_init_max_gap_;
+  double max_pose_jump_, max_jump_speed_;
+  std::optional<rclcpp::Time> pending_stamp_;
+  RawPose pending_raw_pose_, last_raw_pose_;
   double timeout_, duration_;
   bool reset_{true};
   std::optional<rclcpp::Time> local_stamp_, got_local_, vpe_stamp_;

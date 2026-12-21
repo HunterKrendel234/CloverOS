@@ -201,10 +201,16 @@ def check_vpe_anchor(node, reliable):
                    "VPE anchor endpoints did not match")
         spin_for(node, 0.4)
         start = node.get_clock().now()
-        for index, (t, expected) in enumerate(((0.0, 3.0), (0.1, 4.0), (0.7, 3.0))):
+        # Confirm both anchors. The intervening 1 m step in 0.1 s is exactly at the jump limit.
+        observations = (
+            (0.0, 1.0, None), (0.05, 1.0, None), (0.1, 1.0, 3.0),
+            (0.2, 2.0, 4.0),
+            (0.8, 3.0, None), (0.85, 3.0, None), (0.9, 3.0, 3.0),
+        )
+        for t, raw_x, expected in observations:
             stamp = (start + Duration(seconds=t)).to_msg()
             transforms = []
-            for parent, child_id, x in (("map", "test_body", 3.0), ("test_body", "test_board", -1.0-index)):
+            for parent, child_id, x in (("map", "test_body", 3.0), ("test_body", "test_board", -raw_x)):
                 transform = TransformStamped()
                 transform.header.stamp = stamp
                 transform.header.frame_id = parent
@@ -217,8 +223,13 @@ def check_vpe_anchor(node, reliable):
             sample = PoseStamped()
             sample.header.stamp = stamp
             sample.pose.orientation.w = 1.0
+            before = len(estimates)
             vision.publish(sample)
-            spin_until(node, lambda: len(estimates) > index, "Missing stamped board observation")
+            if expected is None:
+                spin_for(node, 0.08)
+                assert len(estimates) == before, "Published before confirming the VPE anchor"
+                continue
+            spin_until(node, lambda: len(estimates) > before, "Missing stamped board observation")
             assert estimates[-1].header.stamp == stamp
             assert np.isclose(estimates[-1].pose.position.x, expected)
 

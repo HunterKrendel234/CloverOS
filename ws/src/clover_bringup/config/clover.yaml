@@ -73,6 +73,12 @@ vpe_publisher:
   frame_id: aruco_map
   offset_frame_id: aruco_map
   offset_timeout: 3.0
+  offset_init_samples: 3       # Consecutive observations required to anchor (1 for immediate lock).
+  offset_init_max_jump: 0.35   # m
+  offset_init_max_yaw_jump: 0.35  # rad
+  offset_init_max_gap: 0.5     # s
+  max_pose_jump: 0.5           # m, 0 disables the in-flight jump filter.
+  max_jump_speed: 5.0          # m/s added to the jump allowance over elapsed time.
   publish_pose_cov: false
   local_frame: map
   child_frame: base_link
