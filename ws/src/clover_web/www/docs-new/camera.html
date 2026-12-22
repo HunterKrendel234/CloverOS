@@ -47,6 +47,8 @@
         <h1>Компьютерное зрение (OpenCV)</h1>
 <p class="docs-lead">Для первого снимка нужны камера и несколько строк Python. OpenCV обрабатывает изображение, а cv_bridge превращает сообщение ROS 2 в массив пикселей.</p>
 
+<p>На дроне можно <a href="#photo">сохранить снимок</a>, <a href="#color">найти цвет</a> или <a href="#qr">прочитать QR-код</a>. На компьютере можно <a href="#stream">открыть HD-поток</a> и <a href="#yolo">запустить YOLO с отправкой GET-запроса</a>.</p>
+
 <h2 id="photo">Сохранить снимок</h2>
 
 <p>Проверьте HD на вкладке «Изображения». Сохраните программу в <code>photo.py</code> и запустите <code>python3 photo.py</code> на Raspberry Pi из папки, куда хотите записать файл. <code>rospy.wait_for_message</code> через <a href="programming.html#compat">слой совместимости</a> ждёт один кадр до 5 с.</p>
@@ -69,7 +71,8 @@ finally:
 <p>Если <code>saved</code> равен <code>False</code>, проверьте права на запись. Если время ожидания истекло, проверьте <a href="camera_setup.html#streams">настройки камеры</a> и поток в терминале. Просмотр окна OpenCV на дроне без рабочего стола не нужен.</p>
 
 <div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div>
-<pre><code>ros2 topic hz /main_camera/image_raw_throttled</code></pre></div>
+<pre><code># На дроне проверяем, поступают ли кадры HD и с какой частотой. Выход по Ctrl+C.
+ros2 topic hz /main_camera/image_raw_throttled</code></pre></div>
 
 <h2 id="color">Найти зелёный цвет</h2>
 
@@ -111,14 +114,159 @@ try:
 finally:
     rospy.signal_shutdown('Готово')  # Закрываем узел</code></pre></div>
 
-<h2 id="stream">Посмотреть видео на ноутбуке</h2>
+<h2 id="stream">Посмотреть HD-поток на ПК</h2>
 
-<p>Подключите компьютер к Wi-Fi дрона. В панели «Изображения» выберите main, HD, aruco detect debug или optical flow. Кнопка под картинкой откроет сам поток. Для потока HD браузер использует сжатые кадры. При работе через роутер замените адрес на IP дрона.</p>
+<p>Подключите компьютер к сети дрона. В панели откройте «Изображения», выберите HD и нажмите кнопку под видео. Для проверки в браузере можно открыть адрес <code>http://192.168.11.1/stream/stream?topic=/main_camera/image_raw_throttled&amp;type=ros_compressed&amp;qos_profile=sensor_data</code>. Если дрон подключён к роутеру, подставьте его IP вместо <code>192.168.11.1</code>.</p>
 
-<div class="code-block"><div class="code-head"><span>text</span><button class="code-copy" type="button">Копировать</button></div>
-<pre><code>http://192.168.11.1/stream/stream?topic=/main_camera/image_raw_throttled&amp;type=ros_compressed&amp;qos_profile=sensor_data</code></pre></div>
+<p>Для просмотра на ПК достаточно OpenCV. Пока есть интернет, установите библиотеку в окружение Python на компьютере. Если планируете сразу перейти к <a href="#yolo">YOLO</a>, ниже есть команда для обеих библиотек.</p>
 
-<p>Запись короткого видео, публикация своего отладочного изображения и параллельное чтение датчиков разобраны в <a href="snippets.html#advanced">продвинутых примерах</a>.</p>
+<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code># Устанавливаем OpenCV на ПК, чтобы открыть поток и показать окно с кадрами.
+pip install opencv-python</code></pre></div>
+
+<p>Сохраните пример на ПК в <code>preview.py</code> и выполните <code>python preview.py</code>. Каждый кадр HD имеет размер 960×720. Штатный предел составляет 5 кадров в секунду. Для выхода нажмите <kbd>q</kbd> в английской раскладке или <kbd>Esc</kbd> в окне видео.</p>
+
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import cv2  # OpenCV открывает видеопоток и показывает кадры на ПК.
+
+DRONE_IP = "192.168.11.1"  # При подключении через роутер укажите IP дрона.
+
+# nginx принимает запрос на порту 80. Для HD берём уже сжатые JPEG:
+# type=ros_compressed экономит процессор Pi на повторном сжатии кадров.
+url = (
+    f"http://{DRONE_IP}/stream/stream?topic=/main_camera/image_raw_throttled"
+    "&amp;type=ros_compressed&amp;qos_profile=sensor_data"
+)
+cap = cv2.VideoCapture(url)  # Открываем соединение один раз на весь просмотр.
+
+try:
+    if not cap.isOpened():
+        raise SystemExit("Проверьте Wi-Fi, IP дрона и HD в панели")
+
+    while True:
+        ok, frame = cap.read()  # Читаем и декодируем следующий JPEG.
+        if not ok:
+            print("Поток прервался")
+            break
+
+        cv2.imshow("Clover HD", frame)  # Показываем кадр на мониторе ПК.
+        if cv2.waitKey(1) &amp; 0xFF in (ord("q"), 27):  # q или Esc
+            break
+finally:
+    cap.release()            # Отключаемся, чтобы дрон перестал слать кадры.
+    cv2.destroyAllWindows()  # Закрываем окно даже после ошибки.</code></pre></div>
+
+<p>В адресе два раза встречается <code>stream</code>. Первая часть пути направляет запрос через nginx на порту 80, вторая выбирает видеопоток. Параметр <code>topic</code> задаёт имя топика, <code>type=ros_compressed</code> берёт готовые JPEG из <code>/main_camera/image_raw_throttled/compressed</code>, а <code>qos_profile=sensor_data</code> выбирает режим подписки для датчиков. Подробнее о <a href="camera_setup.html#streams">потоках камеры</a>.</p>
+
+<h3 id="yolo">Обработка HD-потока на ПК через нейросеть (YOLO) и отправка GET-запроса на дрон</h3>
+
+<p>YOLO находит объекты в кадре. Для каждой находки модель возвращает рамку, название класса и оценку уверенности от 0 до 1. ПК может передать на дрон только название и оценку, например <code>bottle</code> и <code>0.913</code>. Для этого он отправляет короткий HTTP GET-запрос с двумя параметрами в адресе.</p>
+
+<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code># Выполните на ПК с интернетом. Ultralytics запускает YOLO, OpenCV читает видео.
+pip install ultralytics opencv-python
+
+# Заранее загрузите веса в папку проекта, чтобы потом работать без интернета.
+python -c "from ultralytics import YOLO; YOLO('yolo11n.pt')"</code></pre></div>
+
+<ol>
+  <li>Запустите на дроне <a href="snippets.html#http-server">приёмник GET-запросов</a> и проверьте его на столе. Адрес <code>/trigger</code> появится только после запуска этого сервера.</li>
+  <li>Закройте окно предварительного просмотра. Сохраните следующий код в <code>detect.py</code> рядом с файлом модели на ПК и выполните <code>python detect.py</code> из этой папки.</li>
+  <li>Сначала оставьте <code>TARGET_CLASSES</code> пустым. Посмотрите названия в рамках и при необходимости укажите интересующие классы. Для своей модели укажите путь к её файлу в <code>MODEL_PATH</code>.</li>
+</ol>
+
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import time
+from http.client import HTTPException
+from urllib.parse import urlencode
+from urllib.request import urlopen
+
+import cv2
+from ultralytics import YOLO
+
+# Меняйте настройки здесь. Видео и уведомления идут на разные порты.
+DRONE_IP = "192.168.11.1"  # Адрес Raspberry Pi в вашей сети
+DRONE_GET_URL = f"http://{DRONE_IP}:5000/trigger"  # Наш приёмник на дроне
+MODEL_PATH = "yolo11n.pt"  # Файл с весами модели для поиска объектов
+CONF_THRESHOLD = 0.6      # Отбрасываем объекты с меньшей уверенностью
+TARGET_CLASSES = set()    # Все классы. Для выбора укажите {"bottle", "cup"}
+COOLDOWN_SEC = 3.0        # Пауза между попытками отправки, в секундах
+SHOW_WINDOW = True        # False для запуска без окна на ПК
+
+# Берём готовый JPEG через nginx. На Raspberry Pi не нужно ещё раз
+# сжимать кадр, а всю работу нейросети выполняет компьютер.
+STREAM_URL = (
+    f"http://{DRONE_IP}/stream/stream?topic=/main_camera/image_raw_throttled"
+    "&amp;type=ros_compressed&amp;qos_profile=sensor_data"
+)
+
+def notify(label, confidence):
+    # urlencode сохраняет пробелы, кириллицу и символы вроде &amp; внутри названия.
+    # Получатель сможет отдельно прочитать имя класса и оценку уверенности.
+    query = urlencode({"class": label, "confidence": f"{confidence:.3f}"})
+    try:
+        # Без тела запроса urlopen отправляет GET. Ограничиваем ожидание сети.
+        with urlopen(f"{DRONE_GET_URL}?{query}", timeout=2) as response:
+            print("Ответ дрона:", response.status, label, f"{confidence:.3f}")
+    except (OSError, HTTPException) as error:
+        # При недоступном сервере возвращаемся к обработке следующих кадров.
+        print("Не удалось отправить уведомление:", error)
+
+# Загружаем модель один раз. Без device библиотека сама выбирает устройство.
+model = YOLO(MODEL_PATH)
+cap = cv2.VideoCapture(STREAM_URL)
+next_send = 0.0  # Первую находку можно отправить сразу.
+
+try:
+    if not cap.isOpened():
+        raise SystemExit("Не удалось открыть HD. Проверьте адрес и камеру")
+
+    while True:
+        start = time.monotonic()  # Эти часы не зависят от перевода времени на ПК.
+        ok, frame = cap.read()
+        if not ok:
+            print("Нет кадра, проверьте соединение")
+            break
+
+        # Передаём один кадр, поэтому берём первый результат из списка.
+        # Порог conf отсеивает слабые совпадения ещё до перебора рамок.
+        result = model.predict(frame, conf=CONF_THRESHOLD, verbose=False)[0]
+        for box in result.boxes:
+            # Модель возвращает номер класса. По нему находим имя в словаре.
+            label = result.names[int(box.cls.item())]
+            if TARGET_CLASSES and label not in TARGET_CLASSES:
+                continue  # Пропускаем классы вне выбранного набора.
+
+            now = time.monotonic()
+            if now &gt;= next_send:
+                # Один предмет виден на многих кадрах. Делаем паузу даже при
+                # ошибке сети, чтобы не слать новый запрос на каждом кадре.
+                next_send = now + COOLDOWN_SEC
+                notify(label, box.conf.item())
+            break  # За один кадр сообщаем только о первом подходящем объекте.
+
+        if SHOW_WINDOW:
+            # plot рисует все рамки выше порога, включая классы вне фильтра GET.
+            view = result.plot()
+            fps = 1 / max(time.monotonic() - start, 0.001)  # Кадры в секунду
+            cv2.putText(view, f"{fps:.1f} FPS", (12, 30),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
+            cv2.imshow("Clover YOLO", view)
+            if cv2.waitKey(1) &amp; 0xFF in (ord("q"), 27):  # q или Esc
+                break
+except KeyboardInterrupt:
+    print("Остановлено с клавиатуры")  # Без окна выходим по Ctrl+C.
+finally:
+    cap.release()  # Освобождаем сетевой поток при любом выходе.
+    if SHOW_WINDOW:
+        cv2.destroyAllWindows()</code></pre></div>
+
+<div class="callout tip"><strong>Как подключить свой сервер</strong>
+Замените <code>DRONE_GET_URL</code> на адрес обработчика без строки параметров. В <code>notify</code> укажите в словаре <code>urlencode</code> те имена, которые ожидает сервер. Например, для <code>/save</code> передайте <code>{"text": label}</code>. Штатный пример для <code>/trigger</code> отправляет <code>class</code> и <code>confidence</code>. Приёмник сохраняет их в <code>~/data.txt</code>. Затем можно <a href="snippets.html#file-get">отправить текст из файла на другое устройство</a>.</div>
+
+<p>Пауза общая для всех классов. Если предмет остаётся в кадре, программа повторяет уведомление не чаще одного раза в 3 с. Во время запроса обработка кадра на ПК ждёт ответа, поэтому при проблемах с сетью FPS может снизиться. При <code>SHOW_WINDOW = False</code> остановите программу через Ctrl+C в терминале.</p>
+
+<p>В <code>model.predict</code> можно явно выбрать <code>device="cpu"</code> для процессора или <code>device=0</code> для первой доступной видеокарты CUDA. Обычно достаточно автоматического выбора. Запись короткого видео и публикация своего отладочного изображения разобраны в <a href="snippets.html#advanced">продвинутых примерах</a>.</p>
 
         <nav class="docs-pager" aria-label="Навигация по страницам">
           <a class="pager-link prev" href="snippets.html"><small>← Назад</small><strong>Примеры кода и сниппеты</strong></a>

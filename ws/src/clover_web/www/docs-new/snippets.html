@@ -47,6 +47,8 @@
         <h1>Примеры кода и сниппеты</h1>
 <p class="docs-lead">Каждый блок Python можно сохранить в отдельный файл и запустить на Raspberry Pi. Готовые примеры образа находятся в ~/examples/.</p>
 
+<p>Для обмена данными по Wi-Fi перейдите к <a href="#http-server">приёму HTTP GET и записи в файл</a>, <a href="#http-test">проверке с curl</a> или <a href="#file-get">отправке текста на другое устройство</a>. Все три проверки можно провести на столе с выключенными моторами.</p>
+
 <h2 id="read">Узнать режим и заряд</h2>
 
 <p>Начните с программы, которая не включает моторы. Она выводит режим PX4 и напряжение батареи. Уровень заряда в процентах можно посмотреть на вкладке «Обзор».</p>
@@ -151,6 +153,180 @@ finally:
     rclpy.try_shutdown()   # Завершаем работу с ROS 2</code></pre></div>
 
 <p><a href="leds.html#effects">Все эффекты</a> · <a href="camera.html#photo">Снимок с камеры</a> · <a href="laser.html#read">Расстояние до пола</a> · <a href="aruco.html#markers">Проверка ArUco</a> · <a href="config.html#autocalib">Калибровка перед полётом</a></p>
+
+<h2 id="http-server">Приём HTTP GET-запроса на дроне и запись данных в файл</h2>
+
+<p>Один компьютер может передать другому короткую строку прямо в адресе. Например, в <code>/save?text=hello</code> часть <code>/save</code> выбирает действие, а после знака вопроса идёт параметр <code>text</code> со значением <code>hello</code>. Программа ниже принимает запрос, сохраняет строку и отвечает <code>200 OK</code>.</p>
+
+<p>Сохраните код на дроне в <code>receiver.py</code> и выполните <code>python3 receiver.py</code>. Хватит стандартной библиотеки Python. Сервер работает в отдельном потоке, поэтому основной цикл может заниматься своими задачами. Для проверки на столе он просто показывает полученный текст.</p>
+
+<div class="callout warn"><strong>Проверяйте в своей локальной сети</strong>
+Сервер принимает запросы без пароля. Любой, кто может подключиться к порту 5000, сможет заменить содержимое <code>~/data.txt</code>. Используйте свободные имена файлов <code>data.txt</code> и <code>data.txt.tmp</code>. Не передавайте секреты в URL и не выполняйте полученный текст как команду. После проверки остановите сервер клавишами Ctrl+C.</div>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Пример пути с параметрами</th><th>Что запишется в файл</th><th>Откуда приходит запрос</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>/save?text=hello</code></td><td><code>hello</code></td><td>Браузер или curl на ПК.</td></tr>
+    <tr><td><code>/trigger?class=bottle&amp;confidence=0.913</code></td><td><code>bottle 0.913</code></td><td><a href="camera.html#yolo">YOLO на компьютере</a>.</td></tr>
+    <tr><td><code>/receive?value=hello</code></td><td><code>hello</code></td><td><a href="#file-get">Программа отправки текста из файла</a>.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+# На дроне уже используются 80 (nginx), 8000 (API), 8080 (видео),
+# 7681 (терминал) и 5760 (MAVROS). Для своего сервера берём свободный 5000.
+PORT = 5000
+DATA_FILE = Path.home() / "data.txt"  # Путь не зависит от папки запуска.
+received = threading.Event()  # Флаг для связи между сервером и основным циклом.
+
+class Server(HTTPServer):
+    # После остановки можно быстрее занять тот же адрес при перезапуске.
+    # Если другой сервер ещё работает, сначала остановите его.
+    allow_reuse_address = True
+
+class Handler(BaseHTTPRequestHandler):
+    timeout = 5  # Освобождаем сервер, если клиент подключился и замолчал.
+
+    def do_GET(self):
+        # У /save?text=hello путь равен /save, а строка параметров равна text=hello.
+        request = urlparse(self.path)
+        params = parse_qs(request.query)  # Декодируем текст обратно из URL.
+
+        # parse_qs даёт список значений для каждого ключа. Берём первое.
+        # Если ключа нет, подставляем пустую строку и проверяем её ниже.
+        if request.path == "/save":
+            text = params.get("text", [""])[0]  # Ручная проверка из браузера
+        elif request.path == "/trigger":
+            label = params.get("class", [""])[0]  # Название от YOLO
+            score = params.get("confidence", [""])[0]
+            text = f"{label} {score}" if label and score else ""
+            if not request.query:  # Простой сигнал /trigger без параметров
+                text = "trigger"
+        elif request.path == "/receive":
+            text = params.get("value", [""])[0]  # Текст от другого устройства
+        else:
+            self.send_error(404, "Unknown path")  # Чужие пути не меняют файл.
+            return
+
+        if not text.strip():
+            self.send_error(400, "Missing data")  # Сохраняем прежний результат.
+            return
+
+        try:
+            # Пишем во временный файл рядом с основным. После замены другая
+            # программа прочитает целое сообщение даже во время обновления.
+            temp = DATA_FILE.with_name("data.txt.tmp")
+            temp.write_text(text, encoding="utf-8")
+            temp.replace(DATA_FILE)
+        except OSError as error:
+            print("Ошибка записи:", error)
+            self.send_error(500, "Write failed")
+            return
+
+        received.set()  # Сигнализируем только после успешной записи.
+        self.send_response(200)  # Клиент увидит HTTP 200 OK.
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.end_headers()       # Завершаем заголовки и отправляем ответ.
+        self.wfile.write(b"OK\n")
+
+# 0.0.0.0 разрешает приём на всех IPv4-интерфейсах, включая Wi-Fi.
+server = Server(("0.0.0.0", PORT), Handler)
+
+# serve_forever ждёт запросы в отдельном потоке, поэтому основной цикл свободен.
+# daemon=True позволяет завершить программу, даже если этот поток ещё работает.
+worker = threading.Thread(target=server.serve_forever, daemon=True)
+worker.start()
+print("Сервер запущен. Файл:", DATA_FILE)
+
+try:
+    while True:
+        # Ждём сигнал до 0,1 с, чтобы на столе не загружать процессор зря.
+        if received.wait(timeout=0.1):
+            received.clear()  # Сбрасываем флаг перед чтением следующего значения.
+            print("Получено:", DATA_FILE.read_text(encoding="utf-8"))
+        # Здесь основной цикл может выполнять другие задачи программы.
+except KeyboardInterrupt:
+    print("Останавливаем сервер")  # Ctrl+C в терминале
+finally:
+    server.shutdown()      # Просим фоновый поток выйти из serve_forever.
+    server.server_close()  # Освобождаем порт для следующего запуска.</code></pre></div>
+
+<h3 id="http-test">Проверка с компьютера</h3>
+
+<p>Оставьте сервер запущенным. На ПК в той же сети выполните команду ниже или откройте указанный в ней адрес в браузере. Вместо <code>0.0.0.0</code> клиенту нужен реальный IP дрона. В режиме раздачи он обычно равен <code>192.168.11.1</code>.</p>
+
+<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code># Отправляем короткое слово, чтобы проверить связь и запись в файл без полёта.
+curl "http://192.168.11.1:5000/save?text=ok"</code></pre></div>
+
+<p>В ответ придёт <code>OK</code>, а в терминале дрона появится <code>Получено: ok</code>. Во втором терминале на дроне выполните <code>cat ~/data.txt</code>. Повторите запрос с другим словом и убедитесь, что в файле осталось только последнее значение. Запрос <code>/trigger</code> без параметров запишет слово <code>trigger</code>.</p>
+
+<p>Если видите ошибку 404, проверьте путь. При ошибке 400 проверьте имена и значения параметров. Если соединение не установлено, убедитесь, что сервер запущен, оба устройства находятся в одной сети и указан верный IP.</p>
+
+<div class="callout note"><strong>Как использовать флаг в программе с CloverClient</strong>
+Запускайте поток сервера один раз в том же процессе, где работает основной цикл. В этом цикле можно проверить <code>received.is_set()</code> без ожидания, сбросить флаг через <code>received.clear()</code> и прочитать файл. Пока выполняется <code>navigate_wait</code>, сервер продолжает принимать запросы. Основной цикл проверит флаг, когда метод вернёт управление. Несколько запросов могут объединиться в один сигнал. Для обмена между отдельными программами используйте файл, флаг виден только внутри одного процесса.</div>
+
+<h2 id="file-get">Чтение файла и отправка данных GET-запросом на другое устройство</h2>
+
+<p>Если в <code>~/data.txt</code> есть короткая строка, её можно передать роверу, другой Raspberry Pi, ESP32 или ноутбуку. Здесь отправка файла означает передачу его текста в параметре <code>value</code>. Для изображений и длинных сообщений лучше передавать данные в теле запроса, у адреса есть ограничения по длине.</p>
+
+<ol>
+  <li>Запустите <a href="#http-server">тот же приёмник</a> на втором компьютере или используйте собственный сервер с маршрутом <code>/receive</code>. При отдельном запуске на втором компьютере файл появится в домашней папке его пользователя.</li>
+  <li>Впишите IP второго устройства в <code>TARGET_IP</code>. Проверьте порт и путь. Для первой проверки достаточно слова <code>ok</code> из <a href="#http-test">теста с curl</a>.</li>
+  <li>Сохраните скрипт на отправителе в <code>send.py</code> и выполните <code>python3 send.py</code>. Каждый запуск отправляет один запрос.</li>
+</ol>
+
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>from http.client import HTTPException
+from pathlib import Path
+from urllib.parse import urlencode
+from urllib.request import urlopen
+
+# Укажите адрес получателя, например ровера, ESP32, ноутбука или второй Pi.
+# Порт и путь должны совпасть с теми, которые слушает его программа.
+TARGET_IP = "192.168.11.2"  # Пример адреса, проверьте IP в вашей сети
+TARGET_PORT = 5000          # Порт HTTP-сервера получателя
+ENDPOINT = "/receive"       # Путь на этом сервере
+DATA_FILE = Path.home() / "data.txt"  # Файл текущего пользователя
+
+# Отдельно проверяем файл, чтобы не отправить пустое значение по ошибке.
+if not DATA_FILE.is_file():
+    raise SystemExit(f"Сначала создайте файл {DATA_FILE}")
+
+try:
+    text = DATA_FILE.read_text(encoding="utf-8")  # Читаем и русские буквы.
+except (OSError, UnicodeError) as error:
+    raise SystemExit(f"Не удалось прочитать файл: {error}")
+
+if not text.strip():  # Строка из пробелов или переводов строки тоже пустая.
+    raise SystemExit("В файле нет текста для отправки")
+
+# Имя value согласовано с приёмником. urlencode кодирует текст так,
+# чтобы &amp;, + и пробелы остались частью сообщения, а не разделителями.
+query = urlencode({"value": text})
+url = f"http://{TARGET_IP}:{TARGET_PORT}{ENDPOINT}?{query}"
+
+try:
+    # Ждём ответ с тайм-аутом 5 секунд. with закроет соединение после чтения.
+    with urlopen(url, timeout=5) as response:
+        reply = response.read().decode("utf-8", errors="replace")
+        print("Ответ сервера:", response.status, reply)
+except (OSError, HTTPException) as error:
+    # Сюда попадут и тайм-аут, и отказ в соединении, и ошибки HTTP вроде 404.
+    print("Проверьте адрес, порт и путь:", error)</code></pre></div>
+
+<p>Для строки <code>ok</code> и адреса из примера получится <code>http://192.168.11.2:5000/receive?value=ok</code>. Ожидаемый ответ приёмника из этой статьи выглядит как <code>Ответ сервера: 200 OK</code>. Попробуйте строку <code>чай &amp; кофе + 1</code> и сравните файлы на двух устройствах. Библиотека <code>urlencode</code> кодирует специальные символы, а <code>parse_qs</code> восстанавливает их на приёмнике.</p>
+
+<p>Если у получателя другой интерфейс, согласуйте с ним и путь, и имя параметра. Для <code>/save</code> замените <code>ENDPOINT</code> на <code>"/save"</code>, а ключ <code>"value"</code> на <code>"text"</code>. Источником текста может быть и <a href="camera.html#yolo">уведомление от YOLO</a>. Отправитель работает с любой короткой строкой из файла.</p>
 
 <h2 id="advanced">Продвинутые примеры</h2>
 
@@ -324,7 +500,8 @@ finally:
 <p>На земле при работающем <a href="aruco.html#enable-aruco">детекторе</a> и Optical Flow проверьте параметры. После проверки верните <code>enabled</code> в исходное состояние. Для постоянной настройки используйте <a href="config.html">clover.yaml</a>.</p>
 
 <div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div>
-<pre><code>ros2 param get /aruco_detect enabled
+<pre><code># Сначала читаем флаги модулей. Последняя команда показывает доступные параметры PX4.
+ros2 param get /aruco_detect enabled
 ros2 param get /optical_flow enabled
 ros2 param list /mavros/param</code></pre></div>
 
