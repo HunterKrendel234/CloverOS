@@ -45,114 +45,69 @@
 
       <main class="docs-content">
         <h1>Ультразвуковой дальномер HC-SR04</h1>
-        <p class="docs-lead">Подключение дополнительного сонара, чтение расстояния через lgpio и пример остановки перед препятствием.</p>
-        
-<p><strong>Простыми словами.</strong> Сонар посылает звук и измеряет, как быстро вернётся эхо. Этот дополнительный датчик пригодится, чтобы заметить препятствие впереди. Штатный VL53L1X при этом измеряет расстояние до пола.</p>
+<p class="docs-lead">Дополнительный HC-SR04 измеряет время до возвращения эха. Его можно направить вперёд. Штатный лазерный VL53L1X при этом продолжает измерять расстояние вниз.</p>
 
-<div class="callout warn">
-  <strong>Делитель напряжения на пин ECHO обязателен!</strong>
-  HC-SR04 питается от <code>5V</code> и выдаёт на <code>ECHO</code> логические <code>5V</code>, тогда как пины Raspberry Pi рассчитаны строго на <code>3.3V</code>. Подключайте <code>ECHO</code> к Raspberry Pi через делитель из резисторов <strong>1.0 кОм</strong> и <strong>2.2 кОм</strong> (например, <code>TRIG → GPIO23</code>, <code>ECHO → делитель → GPIO24</code>).
+<h2 id="wiring">Подключение</h2>
+
+<div class="callout warn"><strong>Защитите вход Raspberry Pi</strong>
+У обычного HC-SR04 выход ECHO выдаёт 5 В. Используйте преобразователь уровня или рассчитанный делитель до безопасного уровня 3,3 В. Прямое подключение может повредить GPIO. Собирайте схему без питания и со снятыми винтами.</div>
+
+<p>Здесь используются <a href="gpio.html">pigpio и номера BCM</a>. Не подключайте одновременно другие устройства к тем же выводам. Пример выполняется на стенде и не отправляет команд полёта.</p>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Вывод HC-SR04</th><th>Куда подключить</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>VCC</td><td>Питание 5 В для обычного HC-SR04 согласно паспорту.</td></tr>
+    <tr><td>GND</td><td>Общая земля с Raspberry Pi.</td></tr>
+    <tr><td>TRIG</td><td>GPIO17, выход для короткого запускающего импульса.</td></tr>
+    <tr><td>ECHO</td><td>GPIO27, вход через преобразователь уровня или делитель напряжения.</td></tr>
+  </tbody>
+</table>
 </div>
 
-<h2>1. Чтение HC-SR04 и медианная фильтрация (<code>lgpio</code>)</h2>
-<p>Если <code>lgpio</code> не установлен, добавьте его командой <code>sudo apt-get install -y python3-lgpio</code>. Пример берёт среднее по порядку значение из нескольких замеров, чтобы отфильтровать одиночный выброс.</p>
-<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div><pre><code>#!/usr/bin/env python3
-from collections import deque
-from statistics import median
-import time
+<h2 id="distance">Один замер с ограничением времени</h2>
 
-import lgpio
+<p>Датчик поднимает ECHO на время пути звука туда и обратно. <code>pigpio</code> ставит метку времени в микросекундах на каждом изменении уровня. Вычтем время начала из времени конца и разделим пройденный путь пополам.</p>
 
-TRIG = 23
-ECHO = 24
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>from threading import Event
+import pigpio
 
+pi = pigpio.pi()  # Подключаемся к pigpiod
+if not pi.connected:
+    raise SystemExit('Проверьте pigpiod')
 
-class UltrasonicSonar:
-    def __init__(self, trig: int = TRIG, echo: int = ECHO, window: int = 7) -&gt; None:
-        self.trig = trig
-        self.echo = echo
-        self.chip = lgpio.gpiochip_open(0)
-        try:
-            lgpio.gpio_claim_output(self.chip, self.trig, 0)
-            lgpio.gpio_claim_input(self.chip, self.echo)
-        except Exception:
-            lgpio.gpiochip_close(self.chip)
-            raise
-        self.history: deque[float] = deque(maxlen=window)
+ticks = []
+ready = Event()  # Сигнал о конце эха
 
-    def read_distance(self, timeout_sec: float = 0.04) -&gt; float | None:
-        if lgpio.gpio_read(self.chip, self.echo) != 0:
-            return None
-        lgpio.gpio_write(self.chip, self.trig, 1)
-        time.sleep(0.000015)  # импульс 15 мкс
-        lgpio.gpio_write(self.chip, self.trig, 0)
+def echo(pin, level, tick):
+    if level == 1:
+        ticks[:] = [tick]  # Начало импульса
+    elif level == 0 and len(ticks) == 1:
+        ticks.append(tick)  # Конец импульса
+        ready.set()
 
-        t_limit = time.perf_counter() + timeout_sec
-        while lgpio.gpio_read(self.chip, self.echo) == 0:
-            if time.perf_counter() &gt; t_limit:
-                return None
-        t_rise = time.perf_counter()
+pi.set_mode(27, pigpio.INPUT)  # Вход ECHO через делитель
+pi.write(17, 0)               # TRIG в покое
+watch = pi.callback(27, pigpio.EITHER_EDGE, echo)
+try:
+    pi.gpio_trigger(17, 10, 1)  # Импульс 10 мкс
+    if ready.wait(0.1):        # Ждём не более 100 мс
+        us = pigpio.tickDiff(ticks[0], ticks[1])  # Время эха
+        print(f'{us * 343 / 2_000_000:.2f} м')    # Путь в одну сторону
+    else:
+        print('Нет эха')
+finally:
+    watch.cancel()  # Убираем обработчик
+    pi.stop()       # Закрываем соединение</code></pre></div>
 
-        t_limit = t_rise + timeout_sec
-        while lgpio.gpio_read(self.chip, self.echo) == 1:
-            if time.perf_counter() &gt; t_limit:
-                return None
-        t_fall = time.perf_counter()
+<p>Расчёт предполагает скорость звука около 343 м/с. Проверьте расстояние до плоской стены рулеткой. Мягкие предметы и наклонные поверхности дают слабое эхо. При серии замеров делайте паузу по паспорту датчика и берите медиану нескольких достоверных значений.</p>
 
-        # Скорость звука ~343 м/с -&gt; туда и обратно = 171.5 м/с
-        return (t_fall - t_rise) * 171.5
-
-    def read_filtered(self) -&gt; float | None:
-        dist = self.read_distance()
-        if dist is None or not 0.02 &lt;= dist &lt;= 4.0:
-            self.history.clear()
-            return None
-        self.history.append(dist)
-        return float(median(self.history))
-
-    def close(self) -&gt; None:
-        lgpio.gpiochip_close(self.chip)
-
-
-if __name__ == &quot;__main__&quot;:
-    sonar = UltrasonicSonar()
-    try:
-        while True:
-            d = sonar.read_filtered()
-            if d is not None:
-                print(f&quot;Дистанция: {d:.2f} м&quot;)
-            time.sleep(0.06)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        sonar.close()</code></pre></div>
-
-<h2>2. Остановка перед препятствием (<code>CloverClient</code>)</h2>
-<p>Сначала запустите чтение сонара на столе и проверьте замеры. Передайте в функцию созданные в своём сценарии <code>CloverClient</code> и <code>UltrasonicSonar</code>. При отсутствии замера он останавливает движение и запрашивает посадку.</p>
-<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div><pre><code>import time
-
-import rclpy
-from clover_peripherals.clover_client import CloverClient
-
-
-def fly_until_obstacle(clover: CloverClient, sonar) -&gt; None:
-    distance = sonar.read_filtered()
-    if distance is None or distance &lt; 1.0:
-        raise RuntimeError(&quot;Нет допустимого замера или препятствие ближе 1 м&quot;)
-    clover.navigate_wait(z=1.0, frame_id=&quot;body&quot;, auto_arm=True)
-    while rclpy.ok():
-        distance = sonar.read_filtered()
-        if distance is None or distance &lt; 1.0:
-            result = clover.set_position(x=0.0, y=0.0, z=0.0, frame_id=&quot;body&quot;)
-            clover.land_wait()
-            if not result.success:
-                raise RuntimeError(result.message)
-            return
-        result = clover.set_velocity(vx=0.5, vy=0.0, vz=0.0, frame_id=&quot;body&quot;)
-        if not result.success:
-            clover.land_wait()
-            raise RuntimeError(result.message)
-        time.sleep(0.1)</code></pre></div>
+<div class="callout warn"><strong>Если препятствие не видно</strong>
+Отсутствие эха не означает свободный путь. Скрипт выводит один замер в терминал. Он не заменяет <a href="laser.html">штатный дальномер</a> и не включает автоматическую остановку дрона.</div>
 
         <nav class="docs-pager" aria-label="Навигация по страницам">
           <a class="pager-link prev" href="gpio.html"><small>← Назад</small><strong>Работа с GPIO, серво и магнитом</strong></a>

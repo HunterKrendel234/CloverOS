@@ -45,108 +45,65 @@
 
       <main class="docs-content">
         <h1>Системы координат (TF2)</h1>
-        <p class="docs-lead">Дерево систем координат (фреймов) в CloverOS и преобразование координат через tf2_ros в ROS 2 Jazzy.</p>
-        
-<p><strong>Простыми словами.</strong> Координаты отвечают на вопрос «откуда считать?». Команда <code>x=1</code> в <code>body</code> означает «на метр вперёд от дрона», а в <code>aruco_map</code> число отсчитывается от начала карты. TF2 связывает эти системы координат, чтобы один и тот же объект можно было найти и на карте, и относительно корпуса.</p>
+<p class="docs-lead">Система координат, или фрейм, задаёт начало отсчёта и направления осей. TF2 связывает системы между собой. По этой связи дрон понимает, где находится цель.</p>
 
-<h2>1. Основные фреймы CloverOS</h2>
-<p>В соответствии со стандартом ROS (REP-103) для систем координат, связанных с коптером, используются правые оси <strong>FLU</strong>: <strong>X</strong> — вперёд, <strong>Y</strong> — влево, <strong>Z</strong> — вверх (а для мирового фрейма <code>map</code> — <strong>ENU</strong>).</p>
+<h2>Как прочитать положение</h2>
+
+<p>В <code>map</code> координаты отсчитываются от локального начала PX4. Запустите пример на земле и аккуратно переместите дрон со снятыми винтами. Сравните показания при повторном запуске.</p>
+
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import rclpy
+from clover_peripherals.clover_client import CloverClient
+
+rclpy.init()              # Подключаемся к ROS 2
+clover = CloverClient()   # Создаём клиент
+try:
+    t = clover.get_telemetry(frame_id='map')  # Положение в локальной системе
+    print(t.frame_id, t.x, t.y, t.z)          # Три координаты в метрах
+finally:
+    clover.destroy_node()  # Освобождаем узел
+    rclpy.try_shutdown()   # Завершаем работу с ROS 2</code></pre></div>
+
+<p>Если результат <code>nan</code>, проверьте связь PX4, наличие локальной позиции и нужной связи TF. Подробнее о <a href="simple_offboard.html#telemetry">полях телеметрии</a>.</p>
+
+<h2>Как выбрать frame_id</h2>
 
 <div class="table-wrap">
-  <table>
-    <thead><tr><th>Фрейм (<code>frame_id</code>)</th><th>Описание</th></tr></thead>
-    <tbody>
-      <tr><td><code>map</code></td><td>Локальная система координат PX4 относительно точки инициализации полётного контроллера.</td></tr>
-      <tr><td><code>base_link</code></td><td>Жёстко связан с корпусом дрона (учитывает крен, тангаж и рысканье).</td></tr>
-      <tr><td><code>body</code></td><td>Связан с центром дрона и его рысканьем (<code>yaw</code>), но <strong>горизонтален</strong> (без крена и тангажа).</td></tr>
-      <tr><td><code>navigate_target</code></td><td>Последняя целевая точка, заданная сервисом <code>/navigate</code> (удобна для относительных перемещений без накопления ошибки).</td></tr>
-      <tr><td><code>terrain</code></td><td>Точка на поверхности пола прямо под дроном (высота берётся с дальномера, используется в <code>/set_altitude</code>).</td></tr>
-      <tr><td><code>setpoint</code></td><td>Текущая целевая точка (setpoint), которую <code>simple_offboard</code> отправляет в PX4.</td></tr>
-      <tr><td><code>main_camera_optical</code></td><td>Оптическая система координат основной камеры (Z вдоль взгляда, X вправо, Y вниз).</td></tr>
-      <tr><td><code>rangefinder</code></td><td>Система координат лазерного дальномера VL53L1X.</td></tr>
-      <tr><td><code>aruco_map</code></td><td>Система координат загруженной карты ArUco-маркеров.</td></tr>
-      <tr><td><code>aruco_N</code></td><td>Система координат одиночного или нанесённого на карту ArUco-маркера с номером <code>N</code>.</td></tr>
-    </tbody>
-  </table>
+<table>
+  <thead>
+    <tr><th>Система</th><th>Начало и оси</th><th>Когда использовать</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>map</code></td><td>Локальная система PX4 в ROS, ось Z вверх.</td><td>Для фиксированных локальных точек. Не путайте с картой меток.</td></tr>
+    <tr><td><code>body</code></td><td>Центр дрона. X вперёд, Y влево, Z вверх. Учитывается только курс.</td><td>Для взлёта и смещений от текущего положения.</td></tr>
+    <tr><td><code>base_link</code></td><td>Оси корпуса, включая крен и тангаж.</td><td>Для крепления датчиков. При наклоне Z отклоняется от вертикали.</td></tr>
+    <tr><td><code>main_camera_optical</code></td><td>Камера. X вправо по изображению, Y вниз, Z вдоль взгляда.</td><td>Для положения объекта в кадре.</td></tr>
+    <tr><td><code>rangefinder</code></td><td>Лазерный датчик. В штатном креплении луч направлен вниз.</td><td>Для геометрии измерения.</td></tr>
+    <tr><td><code>terrain</code></td><td>Узел сдвигает начало <code>body</code> вниз на измеренную дальность.</td><td>Для высоты над поверхностью при свежем показании.</td></tr>
+    <tr><td><code>aruco_map</code></td><td>Начало и оси из карты меток.</td><td>Для маршрута по залу после привязки.</td></tr>
+    <tr><td><code>aruco_36</code></td><td>Центр и ориентация метки 36.</td><td>Для полёта над конкретной <a href="aruco.html#flight">напольной меткой</a>.</td></tr>
+    <tr><td><code>navigate_target</code></td><td>Конечная точка задания.</td><td>Для <a href="simple_offboard.html#navigate_target">расстояния до цели</a>.</td></tr>
+    <tr><td><code>setpoint</code></td><td>Текущее промежуточное задание.</td><td>Для наблюдения за движением цели вдоль отрезка.</td></tr>
+  </tbody>
+</table>
 </div>
 
-<h2>2. Работа с TF2 в Python (ROS 2 Jazzy)</h2>
-<p>В ROS 2 <code>tf2_ros.TransformListener</code> обязательно принимает вторым аргументом узел <code>node</code>. Для преобразования <code>PoseStamped</code>, <code>PointStamped</code> и <code>Vector3Stamped</code> используется пакет <code>tf2_geometry_msgs</code>:</p>
+<h2>Почему повторная команда может сдвинуть дрон</h2>
 
-<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div><pre><code>#!/usr/bin/env python3
-import time
+<p>Команда <code>navigate_wait(x=1, frame_id='body')</code> задаёт смещение на метр вперёд от положения при вызове. Цель фиксируется в <code>map</code>. Второй вызов отсчитает ещё метр. В <code>aruco_map</code> повтор той же точки ведёт к тем же координатам.</p>
 
-import rclpy
-from rclpy.executors import ExternalShutdownException
-from rclpy.node import Node
-from rclpy.time import Time
-from geometry_msgs.msg import PoseStamped, TransformStamped
-import tf2_ros
-import tf2_geometry_msgs
+<div class="callout warn"><strong>Проверяйте все три координаты</strong>
+Пропущенные <code>x</code>, <code>y</code> и <code>z</code> равны нулю. В <code>map</code> это может направить дрон к началу системы или к нулевой высоте. Для изменения одной высоты используйте <a href="simple_offboard.html#set_altitude">set_altitude</a>.</div>
 
+<h2>Проверка связи TF</h2>
 
-class FrameHelper(Node):
-    def __init__(self) -&gt; None:
-        super().__init__(&quot;frame_helper&quot;)
-        self.tf_buffer = tf2_ros.Buffer(node=self)
-        self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
+<p>В <code>tf2_echo</code> сначала укажите систему отсчёта, затем интересующий объект. Первая команда показывает корпус в <code>map</code>. Вторую запускайте после <a href="aruco.html#vpe">привязки карты</a>. Каждая работает до Ctrl+C.</p>
 
-    def latest_transform(self, target: str, source: str) -&gt; TransformStamped:
-        deadline = time.monotonic() + 3.0
-        while rclpy.ok():
-            try:
-                # Time() (ноль) запрашивает самую свежую трансформацию.
-                return self.tf_buffer.lookup_transform(target, source, Time())
-            except tf2_ros.TransformException:
-                remaining = deadline - time.monotonic()
-                if remaining &lt;= 0.0:
-                    raise
-                rclpy.spin_once(self, timeout_sec=min(0.05, remaining))
-        raise ExternalShutdownException()
+<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>ros2 run tf2_ros tf2_echo map base_link
+ros2 run tf2_ros tf2_echo aruco_map aruco_36</code></pre></div>
 
-    def transform_pose(self, pose: PoseStamped, target_frame: str) -&gt; PoseStamped:
-        transform = self.latest_transform(target_frame, pose.header.frame_id)
-        return tf2_geometry_msgs.do_transform_pose_stamped(pose, transform)
-
-    def get_frame_position(self, target_frame: str, source_frame: str) -&gt; tuple[float, float, float]:
-        position = self.latest_transform(target_frame, source_frame).transform.translation
-        return position.x, position.y, position.z
-
-
-def main() -&gt; None:
-    rclpy.init()
-    node = FrameHelper()
-    try:
-        pose = PoseStamped()
-        pose.header.frame_id = &quot;map&quot;
-        pose.pose.position.x = 1.0
-        pose.pose.position.y = 2.0
-        pose.pose.position.z = 3.0
-        pose.pose.orientation.w = 1.0
-
-        in_base = node.transform_pose(pose, &quot;base_link&quot;)
-        print(&quot;Позиция в base_link:&quot;, in_base.pose.position)
-    except (KeyboardInterrupt, ExternalShutdownException):
-        pass
-    except tf2_ros.TransformException as exc:
-        print(f&quot;Трансформация недоступна: {exc}&quot;)
-    finally:
-        node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
-
-
-if __name__ == &quot;__main__&quot;:
-    main()</code></pre></div>
-
-<h2>3. Диагностика дерева TF из терминала</h2>
-<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div><pre><code># Вывод живой трансформации между двумя фреймами
-ros2 run tf2_ros tf2_echo map base_link
-# После включения ArUco и получения положения по меткам:
-ros2 run tf2_ros tf2_echo aruco_map body
-
-# Проверить наличие топиков /tf и /tf_static
-ros2 topic echo /tf_static --qos-durability transient_local --once</code></pre></div>
+<p>Чтобы получить тот же сдвиг из программы, посмотрите <a href="snippets.html#tf2">пример TF2 на Python</a>.</p>
 
         <nav class="docs-pager" aria-label="Навигация по страницам">
           <a class="pager-link prev" href="optical_flow.html"><small>← Назад</small><strong>Навигация по Optical Flow</strong></a>

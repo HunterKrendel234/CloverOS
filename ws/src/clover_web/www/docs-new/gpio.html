@@ -45,97 +45,85 @@
 
       <main class="docs-content">
         <h1>Работа с GPIO, серво и магнитом</h1>
-        <p class="docs-lead">Управление пинами Raspberry Pi 4B на Ubuntu 24.04 arm64: цифровой ввод/вывод, сервоприводы (ШИМ 50 Гц) и электромагнит.</p>
-        
-<p><strong>Простыми словами.</strong> GPIO — контакты Raspberry Pi для управления внешними устройствами и чтения сигналов. Пин подаёт управляющий сигнал 3,3 В. Для питания сервопривода или катушки используйте отдельное питание и общий GND. В примерах номера GPIO указаны по схеме BCM.</p>
+<p class="docs-lead">Контакты GPIO передают управляющие сигналы. В образе CloverOS для Raspberry Pi 4B установлены библиотека Python pigpio v79, утилита pigs и служба pigpiod.</p>
 
-<div class="callout warn">
-  <strong>Зарезервированные пины (не трогать!)</strong>
-  <ul>
-    <li><strong>GPIO 2, 3</strong> — шина I2C1 (лазерный дальномер VL53L1X).</li>
-    <li><strong>GPIO 14, 15</strong> — UART0 (связь с полётным контроллером PX4).</li>
-    <li><strong>GPIO 21</strong> — сигнальная линия светодиодной ленты WS281x.</li>
-  </ul>
-  Свободные пины для вашей периферии: <strong>GPIO 17, 18, 22, 23, 24, 25, 27</strong> (нумерация BCM).
-</div>
+<h2>Подготовка</h2>
 
-<h2>1. Библиотека GPIO на Ubuntu 24.04 (замена устаревшему <code>pigpio</code>)</h2>
-<p>Примеры используют <strong><code>lgpio</code></strong> для работы через <code>/dev/gpiochip*</code>. Пользователь <code>clover</code> входит в группу <code>gpio</code>.</p>
-<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div><pre><code>sudo apt-get update &amp;&amp; sudo apt-get install -y python3-lgpio python3-gpiozero</code></pre></div>
+<div class="callout warn"><strong>Сначала отключите питание</strong>
+Снимите винты. GPIO Raspberry Pi рассчитаны на сигналы 3,3 В. Не подавайте на них 5 В и не питайте от них сервопривод или катушку. Подберите источник под нагрузку, соедините общую землю GND. Проверьте разводку и пределы устройств до подачи питания.</div>
 
-<h2>2. Цифровой вывод и ввод (<code>lgpio</code>)</h2>
-<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div><pre><code>#!/usr/bin/env python3
-import time
-import lgpio
+<p>В примерах указаны номера BCM. GPIO23 и GPIO24 выбраны для примера, проверьте, что они свободны. GPIO21 занят лентой. Не используйте контакты UART полётного контроллера или I²C дальномера. Демон <code>pigpiod</code> принимает локальные подключения, использует PWM для отсчёта времени и оставляет PCM ленте.</p>
 
-OUT_PIN = 17  # BCM GPIO17
-IN_PIN = 27   # BCM GPIO27
+<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>systemctl is-active pigpiod
+python3 -c "import pigpio; print(pigpio.VERSION)"</code></pre></div>
 
-chip = lgpio.gpiochip_open(0)
+<p>Если служба не активна, на земле проверьте журнал и запустите её. Для скриптов на готовом образе отдельная установка библиотеки не нужна.</p>
+
+<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>journalctl -u pigpiod -b -n 20 --no-pager
+sudo systemctl start pigpiod</code></pre></div>
+
+<h2 id="servo">Сервопривод на GPIO23</h2>
+
+<p>Сервопривод реагирует на длительность импульса. Для многих моделей 1500 мкс соответствует середине хода. Сверьте значение с паспортом и снимите нагрузку с рычага. Подайте управляющий сигнал с GPIO23, питание возьмите от подходящего отдельного источника.</p>
+
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import time
+import pigpio
+
+pi = pigpio.pi()  # Соединяемся с локальной службой
+if not pi.connected:
+    raise SystemExit('Проверьте pigpiod')
+
 try:
-    lgpio.gpio_claim_output(chip, OUT_PIN, 0)
-    lgpio.gpio_claim_input(chip, IN_PIN)
-
-    # Подать высокий уровень (3.3 В) на 2 секунды
-    lgpio.gpio_write(chip, OUT_PIN, 1)
-    time.sleep(2.0)
-    lgpio.gpio_write(chip, OUT_PIN, 0)
-
-    # Прочитать состояние входного пина (0 или 1)
-    level = lgpio.gpio_read(chip, IN_PIN)
-    print(f&quot;Уровень на GPIO{IN_PIN}: {level}&quot;)
+    pi.set_servo_pulsewidth(23, 1500)  # Команда в микросекундах
+    time.sleep(1)                       # Ждём движения рычага
 finally:
-    lgpio.gpiochip_close(chip)</code></pre></div>
+    pi.set_servo_pulsewidth(23, 0)  # Прекращаем импульсы
+    pi.stop()  # Закрываем соединение</code></pre></div>
 
-<h2>3. Управление сервоприводом (ШИМ 50 Гц, импульс 1000–2000 мкс)</h2>
-<p>Стандартный модельный сервопривод (например, механизм сброса груза на <strong>GPIO23</strong> или <strong>GPIO13</strong>) управляется ШИМ-сигналом частотой <strong>50 Гц</strong> (период 20 000 мкс), где длительность импульса <code>1000 мкс</code> = <code>5.0%</code> заполнения, <code>1500 мкс</code> = <code>7.5%</code>, а <code>2000 мкс</code> = <code>10.0%</code>:</p>
-<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div><pre><code>#!/usr/bin/env python3
-import time
-import lgpio
+<p>После отключения импульсов привод может перестать удерживать нагрузку. Не испытывайте механизм над людьми или хрупкими предметами.</p>
 
-SERVO_PIN = 23  # BCM GPIO23
+<h2 id="magnet">Электромагнит на GPIO24</h2>
 
+<p>Используйте силовой ключ на MOSFET с управляющим входом 3,3 В, защитным диодом для катушки и подтяжкой входа к земле. Пример рассчитан на модуль, который включается высоким уровнем. Проверьте допустимый ток, полярность и время включения по паспорту.</p>
 
-def set_servo_us(chip: int, pin: int, pulse_us: float) -&gt; None:
-    # 50 Гц -&gt; период 20000 мкс -&gt; скважность в процентах
-    duty_pct = max(0.0, min(100.0, (float(pulse_us) / 20000.0) * 100.0))
-    lgpio.tx_pwm(chip, pin, 50, duty_pct)
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import time
+import pigpio
 
+pi = pigpio.pi()  # Соединяемся с локальной службой
+if not pi.connected:
+    raise SystemExit('Проверьте pigpiod')
 
-def main() -&gt; None:
-    chip = lgpio.gpiochip_open(0)
-    try:
-        lgpio.gpio_claim_output(chip, SERVO_PIN, 0)
-        set_servo_us(chip, SERVO_PIN, 1000)  # закрыто / крайнее положение 1
-        time.sleep(1.5)
-        set_servo_us(chip, SERVO_PIN, 2000)  # сброс / крайнее положение 2
-        time.sleep(1.5)
-        lgpio.tx_pwm(chip, SERVO_PIN, 50, 0)  # снять ШИМ
-    finally:
-        lgpio.gpiochip_close(chip)
-
-
-if __name__ == &quot;__main__&quot;:
-    main()</code></pre></div>
-
-<h2>4. Управление электромагнитом через MOSFET-ключ</h2>
-<p>Электромагнит подключается к питанию через силовой MOSFET-транзистор (логический вход ключа — на свободный GPIO, например <strong>GPIO18</strong>):</p>
-<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div><pre><code>#!/usr/bin/env python3
-import time
-import lgpio
-
-MAGNET_PIN = 18
-
-chip = lgpio.gpiochip_open(0)
 try:
-    lgpio.gpio_claim_output(chip, MAGNET_PIN, 0)
-    print(&quot;Захват груза (магнит ВКЛ)&quot;)
-    lgpio.gpio_write(chip, MAGNET_PIN, 1)
-    time.sleep(3.0)
-    print(&quot;Сброс груза (магнит ВЫКЛ)&quot;)
-    lgpio.gpio_write(chip, MAGNET_PIN, 0)
+    pi.write(24, 0)  # Начинаем с выключенного ключа
+    pi.write(24, 1)  # Включаем магнит
+    time.sleep(1)    # Держим одну секунду
 finally:
-    lgpio.gpiochip_close(chip)</code></pre></div>
+    pi.write(24, 0)  # Выключаем магнит
+    pi.stop()  # Закрываем соединение</code></pre></div>
+
+<div class="callout warn"><strong>Что делает finally</strong>
+При обычном выходе и Ctrl+C программа пытается отключить выход. При обрыве связи или аварии процесса эта строка может не выполниться. Для безопасного выключения нагрузки предусмотрите аппаратную защиту.</div>
+
+<h2>Прочитать цифровой вход</h2>
+
+<p>Отсоедините модуль магнита до смены схемы. Для кнопки между свободным GPIO24 и GND включите внутреннюю подтяжку к 3,3 В. При нажатии вход покажет ноль.</p>
+
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import pigpio
+
+pi = pigpio.pi()
+if not pi.connected:
+    raise SystemExit('Проверьте pigpiod')
+try:
+    pi.set_mode(24, pigpio.INPUT)        # Переключаем контакт на вход
+    pi.set_pull_up_down(24, pigpio.PUD_UP)  # Задаём высокий уровень в покое
+    print('Нажата:', pi.read(24) == 0)   # Считываем один раз
+finally:
+    pi.stop()  # Закрываем соединение</code></pre></div>
 
         <nav class="docs-pager" aria-label="Навигация по страницам">
           <a class="pager-link prev" href="leds.html"><small>← Назад</small><strong>Светодиодная лента WS281x</strong></a>

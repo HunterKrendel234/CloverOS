@@ -45,165 +45,800 @@
 
       <main class="docs-content">
         <h1>Автономный полёт (OFFBOARD)</h1>
-        <p class="docs-lead">Полное описание API модуля simple_offboard: все 12 сервисов, параметры, поля ответа и примеры на ROS 2 Jazzy.</p>
-        
-<p><strong>Простыми словами.</strong> В OFFBOARD цель задаёт программа на Raspberry Pi. Узел <code>simple_offboard</code> пересчитывает цель в координаты PX4 и передаёт команды 30 раз в секунду по умолчанию. При выходе из OFFBOARD или разоружении <code>auto_release</code> прекращает публикацию команд.</p>
+<p class="docs-lead">Справочник CloverClient. Здесь можно выбрать команду, проверить аргументы и скопировать целый сценарий.</p>
 
-<h2>1. Подключение сервисов в Python (ROS 2)</h2>
-<p>Начните с <a href="programming.html#first-flight">примера на CloverClient</a>. <code>navigate_wait</code> ждёт прибытия, <code>land_wait</code> — разоружения после посадки. Читайте состояние через <code>get_telemetry</code>, а цвет ленты меняйте через <code>set_effect</code>.</p>
-<div class="code-block"><div class="code-head"><span>text</span><button class="code-copy" type="button">Копировать</button></div><pre><code>nan = float(&quot;nan&quot;)
+<p><a href="#telemetry">Телеметрия</a> · <a href="#navigate">Полёт к точке</a> · <a href="#landing">Посадка</a> · <a href="#effect">Свет</a> · <a href="#position">Координаты и скорость</a> · <a href="#yaw">Высота и курс</a> · <a href="#global">GPS</a> · <a href="#thrust">Тяга</a> · <a href="#errors">Ошибки</a> · <a href="#compat">Старые скрипты</a></p>
 
-get_telemetry(frame_id=&quot;map&quot;, timeout_sec=5.0)
-navigate(x=0.0, y=0.0, z=0.0, yaw=nan, speed=0.5, frame_id=&quot;&quot;, auto_arm=False, timeout_sec=10.0)
-navigate_wait(x=0.0, y=0.0, z=0.0, yaw=nan, speed=0.5, frame_id=&quot;body&quot;, auto_arm=False, tolerance=0.2)
-navigate_global(lat, lon, z=0.0, yaw=nan, speed=0.5, frame_id=&quot;map&quot;, auto_arm=False, timeout_sec=10.0)
-set_altitude(z, frame_id=&quot;map&quot;)
-set_yaw(yaw, frame_id=&quot;map&quot;)
-set_yaw_rate(yaw_rate)
-set_position(x=0.0, y=0.0, z=0.0, yaw=nan, frame_id=&quot;&quot;, auto_arm=False)
-set_velocity(vx=0.0, vy=0.0, vz=0.0, yaw=nan, frame_id=&quot;&quot;, auto_arm=False)
-set_attitude(roll=0.0, pitch=0.0, yaw=0.0, thrust=0.5, frame_id=&quot;body&quot;, auto_arm=False)
-set_rates(roll_rate=0.0, pitch_rate=0.0, yaw_rate=0.0, thrust=0.5, auto_arm=False)
-land(timeout_sec=5.0)
-land_wait()
-release()
-set_effect(effect=&quot;fill&quot;, r=0, g=0, b=0, timeout_sec=5.0)</code></pre></div>
+<h2 id="client">Что происходит при вызове</h2>
 
-<h2>2. Подробное описание API</h2>
-<p>Примеры ниже определяют функции. Добавьте нужную функцию в сценарий и вызовите её из <code>main()</code>, передав созданный там <code>CloverClient</code>. Для примеров с фреймом <code>aruco_map</code> сначала <a href="aruco.html#enable-aruco">включите ArUco</a> и убедитесь, что дрон определяет положение по меткам.</p>
+<p>Python передаёт запрос через сервис ROS 2 и ждёт ответа. Полётный узел <code>simple_offboard</code> сам отправляет команды PX4 с частотой 30 Гц. В режиме <code>OFFBOARD</code> PX4 следует этим командам. При выходе из режима или отключении моторов штатный <code>auto_release</code> останавливает передачу. Подсветкой занимается отдельный узел <code>led_node</code>.</p>
 
-<h3><code>/get_telemetry</code> (<code>clover_msgs/srv/GetTelemetry</code>)</h3>
-<p>Возвращает полную телеметрию коптера в заданной системе координат <code>frame_id</code> (по умолчанию <code>map</code>). Недоступные значения возвращаются как <code>NaN</code>.</p>
-<ul>
-  <li><strong>Поля ответа:</strong> <code>frame_id</code>, <code>connected</code>, <code>armed</code>, <code>mode</code>, <code>x, y, z</code> (м), <code>lat, lon</code> (град.), <code>alt</code> (WGS-84, м), <code>vx, vy, vz</code> (м/с), <code>roll, pitch, yaw</code> (рад), <code>roll_rate, pitch_rate, yaw_rate</code> (рад/с), <code>voltage</code> (В), <code>cell_voltage</code> (В).</li>
-</ul>
-<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div><pre><code>import math
+<h3 id="CloverClient"><code>CloverClient</code></h3>
 
+<p>Клиент создаёт подключение к каждому сервису при первом обращении и использует его повторно. Во время ожидания ответа он сам обрабатывает события ROS 2.</p>
+
+<div class="code-block signature"><div class="code-head"><span>text</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>CloverClient(node_name='clover_client')</code></pre></div>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Параметр</th><th>По умолчанию</th><th>Ед.</th><th>Значение</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>node_name</code></td><td><code>'clover_client'</code></td><td>имя</td><td>Имя узла ROS 2.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Конструктор возвращает экземпляр <code>CloverClient</code>. Создавайте его после <code>rclpy.init()</code>, один раз на сценарий.</p>
+
+<p><code>CloverClient</code> сам переводит целые числа (<code>int</code>) в <code>float</code> для координат, скоростей и углов. Можно писать <code>z=1</code>. В полях типа <code>float</code> исходных сообщений ROS 2 через <code>rclpy</code> пишите <code>1.0</code>, например <code>request.z = 1.0</code>.</p>
+
+<p>В сигнатурах звёздочка <code>*</code> означает, что следующий параметр передают по имени. У методов без параметра <code>timeout_sec</code> клиент отводит на сервис 5 с. Блоки с заголовком Python можно сохранить в отдельный файл и запустить по <a href="programming.html">инструкции</a>.</p>
+
+<h2 id="telemetry">Телеметрия без запуска моторов</h2>
+
+<h3 id="get_telemetry"><code>get_telemetry</code></h3>
+
+<p>Телеметрия показывает, что известно о дроне в момент запроса. Выберите систему, относительно которой хотите узнать положение.</p>
+
+<div class="code-block signature"><div class="code-head"><span>text</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>get_telemetry(frame_id='map', timeout_sec=5.0)</code></pre></div>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Параметр</th><th>По умолчанию</th><th>Ед.</th><th>Значение</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>frame_id</code></td><td><code>'map'</code></td><td>имя</td><td><a href="frames.html">Система координат</a>. Пустая строка означает <code>map</code>.</td></tr>
+    <tr><td><code>timeout_sec</code></td><td><code>5.0</code></td><td>с</td><td>Общее время поиска сервиса и ожидания его ответа.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Сервис <code>/get_telemetry</code> возвращает <code>GetTelemetry.Response</code>. Данные лежат прямо в полях ответа. Поля <code>success</code> у него нет.</p>
+
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import math
+import rclpy
 from clover_peripherals.clover_client import CloverClient
 
+rclpy.init()              # Подключаемся к ROS 2
+clover = CloverClient()   # Создаём клиент
+try:
+    t = clover.get_telemetry(frame_id='map')  # Читаем состояние
+    print(t.connected, t.armed, t.mode)       # Проверяем связь и режим
+    if math.isnan(t.voltage):                 # NaN означает, что значения нет
+        print('Нет показания батареи')
+    if t.connected and math.isfinite(t.z):    # Отсекаем и NaN, и бесконечность
+        print(f'Высота в map: {t.z:.2f} м')
+finally:
+    clover.destroy_node()  # Освобождаем узел
+    rclpy.try_shutdown()   # Завершаем работу с ROS 2</code></pre></div>
 
-def show_telemetry(clover: CloverClient, use_aruco: bool = False) -&gt; None:
-    telem = clover.get_telemetry(frame_id=&quot;map&quot;)
-    print(f&quot;xyz=({telem.x:.2f}, {telem.y:.2f}, {telem.z:.2f}) mode={telem.mode} V={telem.voltage:.2f}&quot;)
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Поля ответа</th><th>Ед.</th><th>Что показывают</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>frame_id</code></td><td>имя</td><td>Система координат ответа.</td></tr>
+    <tr><td><code>connected</code></td><td>флаг</td><td>Есть свежая связь с полётным контроллером (FCU).</td></tr>
+    <tr><td><code>armed</code></td><td>флаг</td><td>PX4 разрешил работу моторов. При потере связи значение <code>False</code> не подтверждает посадку.</td></tr>
+    <tr><td><code>mode</code></td><td>строка</td><td>Режим PX4, например <code>POSCTL</code>, <code>OFFBOARD</code> или <code>AUTO.LAND</code>.</td></tr>
+    <tr><td><code>x</code>, <code>y</code>, <code>z</code></td><td>м</td><td>Положение корпуса в выбранной системе.</td></tr>
+    <tr><td><code>vx</code>, <code>vy</code>, <code>vz</code></td><td>м/с</td><td>Компоненты линейной скорости в этой системе.</td></tr>
+    <tr><td><code>roll</code>, <code>pitch</code>, <code>yaw</code></td><td>рад</td><td>Крен, тангаж и курс в выбранной системе.</td></tr>
+    <tr><td><code>roll_rate</code>, <code>pitch_rate</code>, <code>yaw_rate</code></td><td>рад/с</td><td>Угловые скорости из сообщения MAVROS, без поворота в запрошенную систему.</td></tr>
+    <tr><td><code>voltage</code></td><td>В</td><td>Напряжение всей батареи.</td></tr>
+    <tr><td><code>cell_voltage</code></td><td>В</td><td>Первый элемент массива напряжений ячеек MAVROS, если он есть.</td></tr>
+    <tr><td><code>lat</code>, <code>lon</code></td><td>°</td><td>Географические широта и долгота.</td></tr>
+    <tr><td><code>alt</code></td><td>м</td><td>Высота из глобальной позиции MAVROS. Для высоты над полом смотрите <a href="laser.html">дальномер</a>.</td></tr>
+  </tbody>
+</table>
+</div>
 
-    if use_aruco:
-        print(&quot;Высота над картой ArUco:&quot;, clover.get_telemetry(frame_id=&quot;aruco_map&quot;).z)
-    if math.isfinite(telem.lat) and math.isfinite(telem.lon):
-        print(&quot;GPS доступен:&quot;, telem.lat, telem.lon)</code></pre></div>
-<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div><pre><code>ros2 service call /get_telemetry clover_msgs/srv/GetTelemetry &quot;{frame_id: &#x27;map&#x27;}&quot;</code></pre></div>
+<p>Отдельные числа могут быть <code>NaN</code> даже при <code>connected=True</code>. Например, в помещении возможна локальная позиция без GPS. Проверяйте нужные поля через <code>math.isfinite()</code>. Сравнение <code>value == float("nan")</code> не сработает.</p>
 
-<h3><code>/navigate</code> (<code>clover_msgs/srv/Navigate</code>)</h3>
-<p>Плавный полёт по прямой в точку <code>(x, y, z)</code> со скоростью <code>speed</code> (м/с). При <code>yaw=float("nan")</code> узел сохраняет текущую настройку рысканья. Если курс ещё не задан, он берётся из текущей ориентации. При серии перемещений «вперёд-влево-назад» используйте <code>frame_id="navigate_target"</code>, чтобы не накапливать погрешность.</p>
-<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div><pre><code>import math
+<h2 id="navigate">Полёт к точке</h2>
 
+<p>Для обычного маршрута удобнее <code>navigate_wait</code>. Следующая строка выполнится после прибытия. У <code>navigate</code> следующая строка выполнится уже после ответа сервиса и может сменить цель прямо в пути.</p>
+
+<div class="callout warn"><strong>Перед запуском полётных примеров</strong>
+Проверьте датчики со снятыми винтами. Для полёта выберите свободную площадку, проверьте ручное зависание в <code>POSCTL</code> и держите пульт под рукой. При отклонении от маршрута переключите режим на пульте и посадите дрон. <code>Ctrl+C</code> прерывает Python. Узел <code>simple_offboard</code> работает отдельно и может продолжать отправлять последнюю цель. Завершение программы и тайм-аут сами по себе не вызывают посадку. Если скрипт прервался в воздухе, возьмите управление с пульта.</div>
+
+<h3 id="navigate_wait"><code>navigate_wait</code></h3>
+
+<p>Запрашивает перемещение, затем примерно раз в 0,2 с проверяет расстояние до цели.</p>
+
+<div class="code-block signature"><div class="code-head"><span>text</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>navigate_wait(x=0.0, y=0.0, z=0.0, yaw=float('nan'), speed=0.5, frame_id='body', auto_arm=False, tolerance=0.2, *, timeout_sec=60.0)</code></pre></div>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Параметр</th><th>По умолчанию</th><th>Ед.</th><th>Значение</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>x</code></td><td><code>0.0</code></td><td>м</td><td>Координата по X, в <code>body</code> вперёд.</td></tr>
+    <tr><td><code>y</code></td><td><code>0.0</code></td><td>м</td><td>Координата по Y, в <code>body</code> влево.</td></tr>
+    <tr><td><code>z</code></td><td><code>0.0</code></td><td>м</td><td>Координата по Z, в <code>body</code> вверх.</td></tr>
+    <tr><td><code>yaw</code></td><td><code>float('nan')</code></td><td>рад</td><td>Курс относительно оси X. Положительное направление против часовой стрелки при взгляде сверху.</td></tr>
+    <tr><td><code>speed</code></td><td><code>0.5</code></td><td>м/с</td><td>Скорость перемещения цели. При 0 узел берёт штатные 0,5 м/с. Отрицательное значение вызовет отказ.</td></tr>
+    <tr><td><code>frame_id</code></td><td><code>'body'</code></td><td>имя</td><td><a href="frames.html">Система координат</a>. Пустая строка означает <code>map</code>.</td></tr>
+    <tr><td><code>auto_arm</code></td><td><code>False</code></td><td>флаг</td><td><code>True</code> запрашивает OFFBOARD и включение моторов. При <code>False</code> дрон уже должен быть вооружён в OFFBOARD.</td></tr>
+    <tr><td><code>tolerance</code></td><td><code>0.2</code></td><td>м</td><td>Радиус прибытия. Задайте положительное число.</td></tr>
+    <tr><td><code>timeout_sec</code></td><td><code>60.0</code></td><td>с</td><td>Ожидание прибытия после ответа на <code>navigate</code>. Сам запрос имеет отдельный лимит 10 с.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Сервис <code>/navigate</code> возвращает <code>Navigate.Response</code>. При успехе метод отдаёт исходный ответ после прибытия. При отказе или потере нужного режима возникает исключение.</p>
+
+<p>Сначала взлетите вертикально в <code>frame_id='body'</code>. Дрон прибавит метр к высоте старта, сохранив X и Y. После взлёта проверьте привязку карты. У <code>aruco_map</code> и <code>aruco_36</code> свои начала координат, поэтому нулевые X и Y могут сразу увести дрон вбок. <a href="aruco.html#flight">Пример с метками</a>.</p>
+
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import rclpy
 from clover_peripherals.clover_client import CloverClient
 
+rclpy.init()              # Подключаемся к ROS 2
+clover = CloverClient()   # Создаём клиент
+try:
+    clover.navigate_wait(z=1, frame_id='body', auto_arm=True)  # Взлетаем на 1 м
+    clover.navigate_wait(x=0.5, speed=0.3, frame_id='body')  # На полметра вперёд
+    clover.land_wait()  # Ждём посадки
+finally:
+    clover.destroy_node()  # Освобождаем узел
+    rclpy.try_shutdown()   # Завершаем работу с ROS 2</code></pre></div>
 
-def fly_over_map(clover: CloverClient) -&gt; None:
-    clover.navigate_wait(z=1.5, speed=0.5, frame_id=&quot;body&quot;, auto_arm=True)
-    clover.navigate_wait(x=3.0, y=2.0, z=2.0, speed=1.0, frame_id=&quot;aruco_map&quot;)
-    # Влево на 2 м от предыдущей цели.
-    clover.navigate_wait(y=2.0, speed=1.0, frame_id=&quot;navigate_target&quot;)
-    # Поворот относительно текущего курса без изменения координат цели.
-    result = clover.set_yaw(yaw=math.radians(-90.0), frame_id=&quot;body&quot;)
-    if not result.success:
-        raise RuntimeError(result.message)
-    clover.land_wait()</code></pre></div>
-<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div><pre><code>ros2 service call /navigate clover_msgs/srv/Navigate &quot;{x: 0.0, y: 0.0, z: 1.5, yaw: .nan, speed: 0.5, frame_id: &#x27;body&#x27;, auto_arm: true}&quot; </code></pre></div>
+<p><code>yaw=float('nan')</code> оставляет прежнее задание курса. Если задания ещё нет, узел берёт текущий курс. Явный <code>yaw=0</code> ориентирует нос вдоль оси X выбранной системы. Критерий прилёта учитывает только расстояние, поэтому поворот может ещё продолжаться.</p>
 
-<h3><code>/navigate_global</code> (<code>clover_msgs/srv/NavigateGlobal</code>)</h3>
-<p>Полёт по прямой в глобальные координаты <code>lat, lon</code> (градусы) на высоте <code>z</code> (в фрейме <code>frame_id</code>):</p>
-<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div><pre><code>from clover_peripherals.clover_client import CloverClient
+<h3 id="navigate_target">Как измеряется расстояние</h3>
 
+<p>В системе <code>navigate_target</code> начало совпадает с целью. Метод проверяет <code>math.hypot(t.x, t.y, t.z) &lt; tolerance</code>. При допуске 0,2 м дрон может завершить ожидание в 19 см от точки. В топике <code>/simple_offboard/target</code> видны <code>active</code>, <code>frame_id</code>, <code>marker_id</code> (−1 для цели без номера метки) и <code>position_in_map</code>.</p>
 
-def fly_to_gps(clover: CloverClient, lat: float, lon: float, altitude_m: float) -&gt; None:
-    # Высота в локальном фрейме map. Выберите точку и высоту для своей площадки.
-    result = clover.navigate_global(lat=lat, lon=lon, z=altitude_m, speed=1.0, frame_id=&quot;map&quot;)
-    if not result.success:
-        raise RuntimeError(result.message)</code></pre></div>
+<h3 id="navigate-call"><code>navigate</code></h3>
 
-<h3><code>/set_altitude</code>, <code>/set_yaw</code>, <code>/set_yaw_rate</code></h3>
-<p>Позволяют независимо менять высоту или курс, не прерывая текущее движение по <code>/navigate</code> или <code>/set_position</code>:</p>
-<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div><pre><code>import math
+<p>Используйте, если во время полёта программа должна заняться другой задачей. Отдельно проверьте, принял ли сервис цель.</p>
 
+<div class="code-block signature"><div class="code-head"><span>text</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>navigate(x=0.0, y=0.0, z=0.0, yaw=float('nan'), speed=0.5, frame_id='', auto_arm=False, timeout_sec=10.0)</code></pre></div>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Параметр</th><th>По умолчанию</th><th>Ед.</th><th>Значение</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>x</code></td><td><code>0.0</code></td><td>м</td><td>Координата по X, в <code>body</code> вперёд.</td></tr>
+    <tr><td><code>y</code></td><td><code>0.0</code></td><td>м</td><td>Координата по Y, в <code>body</code> влево.</td></tr>
+    <tr><td><code>z</code></td><td><code>0.0</code></td><td>м</td><td>Координата по Z, в <code>body</code> вверх.</td></tr>
+    <tr><td><code>yaw</code></td><td><code>float('nan')</code></td><td>рад</td><td>Курс относительно оси X. Положительное направление против часовой стрелки при взгляде сверху.</td></tr>
+    <tr><td><code>speed</code></td><td><code>0.5</code></td><td>м/с</td><td>Скорость перемещения цели. При 0 узел берёт штатные 0,5 м/с. Отрицательное значение вызовет отказ.</td></tr>
+    <tr><td><code>frame_id</code></td><td><code>''</code></td><td>имя</td><td><a href="frames.html">Система координат</a>. Пустая строка означает <code>map</code>.</td></tr>
+    <tr><td><code>auto_arm</code></td><td><code>False</code></td><td>флаг</td><td><code>True</code> запрашивает OFFBOARD и включение моторов. При <code>False</code> дрон уже должен быть вооружён в OFFBOARD.</td></tr>
+    <tr><td><code>timeout_sec</code></td><td><code>10.0</code></td><td>с</td><td>Общее время поиска сервиса и ожидания его ответа.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Сервис <code>/navigate</code> возвращает <code>Navigate.Response</code>. Ответ содержит <code>success</code> и <code>message</code>. Успех означает принятие команды.</p>
+
+<p>Обратите внимание на <code>frame_id=''</code>. Без явного <code>body</code> узел использует <code>map</code>. В примере ниже после взлёта дрон получает команду удерживать текущую точку, а программа сразу читает телеметрию.</p>
+
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import rclpy
 from clover_peripherals.clover_client import CloverClient
 
+rclpy.init()              # Подключаемся к ROS 2
+clover = CloverClient()   # Создаём клиент
+try:
+    clover.navigate_wait(z=1, frame_id='body', auto_arm=True)  # Взлетаем на 1 м
+    try:
+        reply = clover.navigate(frame_id='body')  # Нулевое смещение
+        print(reply.success, reply.message)       # Ответ сервиса
+        print(clover.get_telemetry().mode)        # Работаем без ожидания прилёта
+    finally:
+        if rclpy.ok():
+            clover.land_wait()  # Пробуем сесть и при ошибке маршрута
+finally:
+    clover.destroy_node()  # Освобождаем узел
+    rclpy.try_shutdown()   # Завершаем работу с ROS 2</code></pre></div>
 
-def set_height_and_yaw(clover: CloverClient) -&gt; None:
-    result = clover.set_altitude(z=2.0, frame_id=&quot;terrain&quot;)
-    if not result.success:
-        raise RuntimeError(result.message)
-    result = clover.set_yaw(yaw=math.radians(-90.0), frame_id=&quot;body&quot;)
-    if not result.success:
-        raise RuntimeError(result.message)
+<h2 id="landing">Посадка и завершение управления</h2>
 
+<h3 id="land_wait"><code>land_wait</code></h3>
 
-def start_turn(clover: CloverClient) -&gt; None:
-    result = clover.set_yaw_rate(yaw_rate=0.5)  # Против часовой стрелки, рад/с.
-    if not result.success:
-        raise RuntimeError(result.message)
+<p>Просит PX4 перейти в AUTO.LAND и ждёт, пока свежая телеметрия подтвердит <code>armed=False</code>. Пока моторы включены, проверяет режим посадки.</p>
 
+<div class="code-block signature"><div class="code-head"><span>text</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>land_wait(*, timeout_sec=30.0)</code></pre></div>
 
-def hold_current_yaw(clover: CloverClient) -&gt; None:
-    result = clover.set_yaw(yaw=float(&quot;nan&quot;))  # Зафиксировать текущий курс.
-    if not result.success:
-        raise RuntimeError(result.message)</code></pre></div>
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Параметр</th><th>По умолчанию</th><th>Ед.</th><th>Значение</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>timeout_sec</code></td><td><code>30.0</code></td><td>с</td><td>Ожидание отключения моторов. Вызов <code>land()</code> перед этим имеет свой лимит 5 с.</td></tr>
+  </tbody>
+</table>
+</div>
 
-<h3><code>/set_position</code> и <code>/set_velocity</code></h3>
-<p><code>set_position</code> задаёт мгновенную целевую точку (подходит для кривых траекторий и слежения за движущейся целью); <code>set_velocity</code> задаёт вектор скорости <code>(vx, vy, vz)</code> (<code>frame_id</code> определяет только направление вектора):</p>
-<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div><pre><code>from clover_peripherals.clover_client import CloverClient
+<p>Сервис <code>/land</code> возвращает <code>Trigger.Response</code>. Возвращает ответ <code>land</code> после отключения моторов.</p>
 
+<details><summary>Полный сценарий с ожиданием посадки</summary>
 
-def hold_position(clover: CloverClient) -&gt; None:
-    result = clover.set_position(x=0.0, y=0.0, z=0.0, frame_id=&quot;body&quot;)
-    if not result.success:
-        raise RuntimeError(result.message)
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import rclpy
+from clover_peripherals.clover_client import CloverClient
 
+rclpy.init()              # Подключаемся к ROS 2
+clover = CloverClient()   # Создаём клиент
+try:
+    clover.navigate_wait(z=1, frame_id='body', auto_arm=True)  # Взлетаем на 1 м
+    clover.land_wait(timeout_sec=40)  # Даём на посадку до 40 с
+finally:
+    clover.destroy_node()  # Освобождаем узел
+    rclpy.try_shutdown()   # Завершаем работу с ROS 2</code></pre></div>
 
-def fly_forward(clover: CloverClient) -&gt; None:
-    result = clover.set_velocity(vx=1.0, vy=0.0, vz=0.0, frame_id=&quot;body&quot;)
-    if not result.success:
-        raise RuntimeError(result.message)</code></pre></div>
+</details>
 
-<h3><code>/set_attitude</code> и <code>/set_rates</code></h3>
-<p>Низкоуровневое управление углами ориентации (аналог <code>STABILIZED</code>) и угловыми скоростями (аналог <code>ACRO</code>). <code>thrust</code> задаётся от <code>0.0</code> до <code>1.0</code>. Положительные направления: <code>yaw_rate</code> — против часовой, <code>pitch_rate</code> — вперёд, <code>roll_rate</code> — влево.</p>
-<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div><pre><code>from clover_peripherals.clover_client import CloverClient
+<h3 id="land"><code>land</code></h3>
 
+<p>Запрашивает посадку из OFFBOARD. Штатный узел ждёт переключения в AUTO.LAND и прекращает передачу полётных команд.</p>
 
-def set_pitch(clover: CloverClient) -&gt; None:
-    result = clover.set_attitude(roll=0.0, pitch=0.1, yaw=0.0, thrust=0.55, frame_id=&quot;body&quot;)
-    if not result.success:
-        raise RuntimeError(result.message)
+<div class="code-block signature"><div class="code-head"><span>text</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>land(timeout_sec=5.0)</code></pre></div>
 
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Параметр</th><th>По умолчанию</th><th>Ед.</th><th>Значение</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>timeout_sec</code></td><td><code>5.0</code></td><td>с</td><td>Общее время поиска сервиса и ожидания его ответа.</td></tr>
+  </tbody>
+</table>
+</div>
 
-def set_pitch_rate(clover: CloverClient) -&gt; None:
-    result = clover.set_rates(roll_rate=0.0, pitch_rate=0.5, yaw_rate=0.0, thrust=0.55)
-    if not result.success:
-        raise RuntimeError(result.message)</code></pre></div>
+<p>Сервис <code>/land</code> возвращает <code>Trigger.Response</code>. <code>success</code> и <code>message</code> сообщают о переходе в режим посадки. Моторы ещё могут работать.</p>
 
-<h3><code>/land</code> и <code>/simple_offboard/release</code></h3>
-<p><code>/land</code> переводит PX4 в <code>AUTO.LAND</code> (для автодизарма после касания параметр PX4 <code>COM_DISARM_LAND</code> должен быть <code>&gt; 0</code>). <code>/simple_offboard/release</code> прекращает публикацию setpoints.</p>
-<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div><pre><code>from clover_peripherals.clover_client import CloverClient
+<p>Следующий пример запускают отдельно для уже летящего дрона в OFFBOARD. Контролируйте окончание посадки в панели. Повторный <code>land_wait</code> снова вызовет <code>land</code>, а после смены режима PX4 узел отклонит повторный запрос.</p>
 
+<details><summary>Запросить посадку и вывести ответ</summary>
 
-def start_landing(clover: CloverClient) -&gt; None:
-    result = clover.land()
-    if not result.success:
-        raise RuntimeError(result.message)
-    print(&quot;Начата посадка&quot;)
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import rclpy
+from clover_peripherals.clover_client import CloverClient
 
+rclpy.init()              # Подключаемся к ROS 2
+clover = CloverClient()   # Создаём клиент
+try:
+    reply = clover.land()  # Запрашиваем AUTO.LAND один раз
+    print(reply.success, reply.message)  # Проверяем результат переключения
+finally:
+    clover.destroy_node()  # Освобождаем узел
+    rclpy.try_shutdown()   # Завершаем работу с ROS 2</code></pre></div>
 
-# Вариант с ожиданием разоружения. Выберите одну функцию посадки.
-def land_and_wait(clover: CloverClient) -&gt; None:
-    clover.land_wait()
+</details>
 
+<h3 id="release"><code>release</code></h3>
 
-def release_offboard(clover: CloverClient) -&gt; None:
-    result = clover.release()
-    if not result.success:
-        raise RuntimeError(result.message)</code></pre></div>
-<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div><pre><code>ros2 service call /land std_srvs/srv/Trigger &quot;{}&quot;
-ros2 service call /simple_offboard/release std_srvs/srv/Trigger &quot;{}&quot; </code></pre></div>
+<p>Прекращает отправку заданий и снимает активную цель. Режим и состояние моторов напрямую не меняет.</p>
+
+<div class="code-block signature"><div class="code-head"><span>text</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>release()</code></pre></div>
+
+<p>Параметров нет.</p>
+
+<p>Сервис <code>/simple_offboard/release</code> возвращает <code>Trigger.Response</code>. Поля <code>success</code> и <code>message</code> сообщают, принял ли узел команду.</p>
+
+<div class="callout warn"><strong>Прекращение управления</strong>
+В воздухе потеря потока OFFBOARD может запустить защитное действие PX4. Для посадки используйте <code>land_wait()</code>. Пример <code>release</code> предназначен для проверки на земле после отключения моторов.</div>
+
+<details><summary>Проверить release на земле</summary>
+
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import rclpy
+from clover_peripherals.clover_client import CloverClient
+
+rclpy.init()              # Подключаемся к ROS 2
+clover = CloverClient()   # Создаём клиент
+try:
+    t = clover.get_telemetry()        # Проверяем состояние PX4
+    if t.connected and not t.armed:
+        print(clover.release().success)  # Очищаем цель на земле
+finally:
+    clover.destroy_node()  # Освобождаем узел
+    rclpy.try_shutdown()   # Завершаем работу с ROS 2</code></pre></div>
+
+</details>
+
+<h2 id="effect">Светодиодная лента</h2>
+
+<h3 id="set_effect"><code>set_effect</code></h3>
+
+<p>Меняет цвет и эффект сразу на всей ленте. Клиент приводит каналы к целым числам и ограничивает их диапазоном 0…255.</p>
+
+<div class="code-block signature"><div class="code-head"><span>text</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>set_effect(effect='fill', r=0, g=0, b=0, timeout_sec=5.0)</code></pre></div>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Параметр</th><th>По умолчанию</th><th>Ед.</th><th>Значение</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>effect</code></td><td><code>'fill'</code></td><td>имя</td><td>Один из восьми эффектов ниже.</td></tr>
+    <tr><td><code>r</code></td><td><code>0</code></td><td>0…255</td><td>Красный канал RGB.</td></tr>
+    <tr><td><code>g</code></td><td><code>0</code></td><td>0…255</td><td>Зелёный канал RGB.</td></tr>
+    <tr><td><code>b</code></td><td><code>0</code></td><td>0…255</td><td>Синий канал RGB.</td></tr>
+    <tr><td><code>timeout_sec</code></td><td><code>5.0</code></td><td>с</td><td>Общее время поиска сервиса и ожидания его ответа.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Сервис <code>/led/set_effect</code> возвращает <code>SetLEDEffect.Response</code>. Поля <code>success</code> и <code>message</code> сообщают, принял ли узел команду.</p>
+
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import rclpy
+from clover_peripherals.clover_client import CloverClient
+
+rclpy.init()              # Подключаемся к ROS 2
+clover = CloverClient()   # Создаём клиент
+try:
+    reply = clover.set_effect('fill', 0, 80, 0)  # Мягкий зелёный
+    print(reply.success, reply.message)         # Ответ узла ленты
+finally:
+    clover.destroy_node()  # Освобождаем узел
+    rclpy.try_shutdown()   # Завершаем работу с ROS 2</code></pre></div>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Эффект</th><th>Что увидите</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>fill</code></td><td>Вся лента сразу меняет цвет. Чёрный гасит её.</td></tr>
+    <tr><td><code>blink</code></td><td>Мигание с частотой 2 Гц.</td></tr>
+    <tr><td><code>blink_fast</code></td><td>Быстрое мигание с частотой 4 Гц.</td></tr>
+    <tr><td><code>fade</code></td><td>Плавный переход от прежних цветов к новому за 0,5 с.</td></tr>
+    <tr><td><code>wipe</code></td><td>За 0,5 с цвет последовательно заполняет ленту.</td></tr>
+    <tr><td><code>flash</code></td><td>Две вспышки с шагом фаз 0,1 с, затем возврат к прежнему эффекту.</td></tr>
+    <tr><td><code>rainbow</code></td><td>Разные цвета бегут по ленте, цикл 5 с.</td></tr>
+    <tr><td><code>rainbow_fill</code></td><td>Все диоды одновременно меняют цвет, цикл 5 с.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>В обоих радужных эффектах цвета выбирает узел. Вызов <code>clover.set_effect()</code> гасит ленту. <a href="leds.html">Сигналы PX4 и настройки</a>.</p>
+
+<h2 id="position">Прямое управление координатами и скоростью</h2>
+
+<p>Здесь и ниже полные примеры можно раскрыть перед копированием. Сценарии с <code>auto_arm=True</code> запускают моторы. В них блок <code>finally</code> пробует посадить дрон после манёвра, пока ROS 2 доступна. При потере связи или ручном переключении режима пилот отвечает за посадку.</p>
+
+<h3 id="set_position"><code>set_position</code></h3>
+
+<p>Сразу передаёт целевую позицию без плавного перемещения цели с заданной скоростью. Для траектории подавайте близкие точки. Большое изменение координат может вызвать резкий манёвр.</p>
+
+<div class="code-block signature"><div class="code-head"><span>text</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>set_position(x=0.0, y=0.0, z=0.0, yaw=float('nan'), frame_id='', auto_arm=False)</code></pre></div>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Параметр</th><th>По умолчанию</th><th>Ед.</th><th>Значение</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>x</code></td><td><code>0.0</code></td><td>м</td><td>Координата по X, в <code>body</code> вперёд.</td></tr>
+    <tr><td><code>y</code></td><td><code>0.0</code></td><td>м</td><td>Координата по Y, в <code>body</code> влево.</td></tr>
+    <tr><td><code>z</code></td><td><code>0.0</code></td><td>м</td><td>Координата по Z, в <code>body</code> вверх.</td></tr>
+    <tr><td><code>yaw</code></td><td><code>float('nan')</code></td><td>рад</td><td>Курс относительно оси X. Положительное направление против часовой стрелки при взгляде сверху.</td></tr>
+    <tr><td><code>frame_id</code></td><td><code>''</code></td><td>имя</td><td><a href="frames.html">Система координат</a>. Пустая строка означает <code>map</code>.</td></tr>
+    <tr><td><code>auto_arm</code></td><td><code>False</code></td><td>флаг</td><td><code>True</code> запрашивает OFFBOARD и включение моторов. При <code>False</code> дрон уже должен быть вооружён в OFFBOARD.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Сервис <code>/set_position</code> возвращает <code>SetPosition.Response</code>. Поля <code>success</code> и <code>message</code> сообщают, принял ли узел команду.</p>
+
+<details><summary>После взлёта сместиться на 10 см вперёд</summary>
+
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import time
+import rclpy
+from clover_peripherals.clover_client import CloverClient
+
+rclpy.init()              # Подключаемся к ROS 2
+clover = CloverClient()   # Создаём клиент
+try:
+    clover.navigate_wait(z=1, frame_id='body', auto_arm=True)  # Взлетаем на 1 м
+    try:
+        r = clover.set_position(x=0.1, frame_id='body')  # Близкая цель
+        print(r.success, r.message)                      # Проверяем ответ
+        time.sleep(2)                                    # Даём время на движение
+    finally:
+        if rclpy.ok():
+            clover.land_wait()  # Пробуем сесть и при ошибке маршрута
+finally:
+    clover.destroy_node()  # Освобождаем узел
+    rclpy.try_shutdown()   # Завершаем работу с ROS 2</code></pre></div>
+
+</details>
+
+<h3 id="set_velocity"><code>set_velocity</code></h3>
+
+<p>Задаёт скорость, которая сохраняется до следующей команды или выхода из режима. Нулевые скорости останавливают движение, но не задают точку удержания.</p>
+
+<div class="code-block signature"><div class="code-head"><span>text</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>set_velocity(vx=0.0, vy=0.0, vz=0.0, yaw=float('nan'), frame_id='', auto_arm=False)</code></pre></div>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Параметр</th><th>По умолчанию</th><th>Ед.</th><th>Значение</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>vx</code></td><td><code>0.0</code></td><td>м/с</td><td>Скорость вдоль оси X.</td></tr>
+    <tr><td><code>vy</code></td><td><code>0.0</code></td><td>м/с</td><td>Скорость вдоль оси Y.</td></tr>
+    <tr><td><code>vz</code></td><td><code>0.0</code></td><td>м/с</td><td>Скорость вдоль оси Z.</td></tr>
+    <tr><td><code>yaw</code></td><td><code>float('nan')</code></td><td>рад</td><td>Курс относительно оси X. Положительное направление против часовой стрелки при взгляде сверху.</td></tr>
+    <tr><td><code>frame_id</code></td><td><code>''</code></td><td>имя</td><td><a href="frames.html">Система координат</a>. Пустая строка означает <code>map</code>.</td></tr>
+    <tr><td><code>auto_arm</code></td><td><code>False</code></td><td>флаг</td><td><code>True</code> запрашивает OFFBOARD и включение моторов. При <code>False</code> дрон уже должен быть вооружён в OFFBOARD.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Сервис <code>/set_velocity</code> возвращает <code>SetVelocity.Response</code>. Поля <code>success</code> и <code>message</code> сообщают, принял ли узел команду.</p>
+
+<details><summary>Короткое движение и команда остановки</summary>
+
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import time
+import rclpy
+from clover_peripherals.clover_client import CloverClient
+
+rclpy.init()              # Подключаемся к ROS 2
+clover = CloverClient()   # Создаём клиент
+try:
+    clover.navigate_wait(z=1, frame_id='body', auto_arm=True)  # Взлетаем на 1 м
+    try:
+        r = clover.set_velocity(vx=0.1, frame_id='body')  # 10 см/с вперёд
+        if r.success:
+            time.sleep(1)                                # Движение около секунды
+            print(clover.set_velocity().success)          # Все скорости в ноль
+        else:
+            print(r.message)                              # Причина отказа
+    finally:
+        if rclpy.ok():
+            clover.land_wait()  # Пробуем сесть и при ошибке маршрута
+finally:
+    clover.destroy_node()  # Освобождаем узел
+    rclpy.try_shutdown()   # Завершаем работу с ROS 2</code></pre></div>
+
+</details>
+
+<h2 id="yaw">Высота и курс</h2>
+
+<p>Эти команды меняют часть уже действующего задания. Сами они не включают моторы. В примерах сначала выполняется вертикальный взлёт.</p>
+
+<h3 id="set_altitude"><code>set_altitude</code></h3>
+
+<p>Меняет только высоту цели. Сначала задайте позицию через <code>navigate_wait</code> или <code>set_position</code>. В режимах скорости, ориентации и угловых скоростей узел отклонит команду.</p>
+
+<div class="code-block signature"><div class="code-head"><span>text</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>set_altitude(z, frame_id='map')</code></pre></div>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Параметр</th><th>По умолчанию</th><th>Ед.</th><th>Значение</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>z</code></td><td>обязательно</td><td>м</td><td>Координата по Z, в <code>body</code> вверх.</td></tr>
+    <tr><td><code>frame_id</code></td><td><code>'map'</code></td><td>имя</td><td><a href="frames.html">Система координат</a>. Пустая строка означает <code>map</code>.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Сервис <code>/set_altitude</code> возвращает <code>SetAltitude.Response</code>. Поля <code>success</code> и <code>message</code> сообщают, принял ли узел команду.</p>
+
+<details><summary>Поднять цель ещё на 20 см</summary>
+
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import time
+import rclpy
+from clover_peripherals.clover_client import CloverClient
+
+rclpy.init()              # Подключаемся к ROS 2
+clover = CloverClient()   # Создаём клиент
+try:
+    clover.navigate_wait(z=1, frame_id='body', auto_arm=True)  # Взлетаем на 1 м
+    try:
+        r = clover.set_altitude(z=0.2, frame_id='body')  # От текущей высоты
+        print(r.success, r.message)                      # Проверяем ответ
+        time.sleep(2)                                    # Даём время на подъём
+    finally:
+        if rclpy.ok():
+            clover.land_wait()  # Пробуем сесть и при ошибке маршрута
+finally:
+    clover.destroy_node()  # Освобождаем узел
+    rclpy.try_shutdown()   # Завершаем работу с ROS 2</code></pre></div>
+
+</details>
+
+<h3 id="set_yaw"><code>set_yaw</code></h3>
+
+<p>Задаёт угол курса. В <code>body</code> угол считается от направления носа в момент вызова. Для перевода градусов в радианы используйте <code>math.radians</code>.</p>
+
+<div class="code-block signature"><div class="code-head"><span>text</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>set_yaw(yaw, frame_id='map')</code></pre></div>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Параметр</th><th>По умолчанию</th><th>Ед.</th><th>Значение</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>yaw</code></td><td>обязательно</td><td>рад</td><td>Курс относительно оси X. Положительное направление против часовой стрелки при взгляде сверху.</td></tr>
+    <tr><td><code>frame_id</code></td><td><code>'map'</code></td><td>имя</td><td><a href="frames.html">Система координат</a>. Пустая строка означает <code>map</code>.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Сервис <code>/set_yaw</code> возвращает <code>SetYaw.Response</code>. Поля <code>success</code> и <code>message</code> сообщают, принял ли узел команду.</p>
+
+<details><summary>Повернуть нос на 30° влево</summary>
+
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import math
+import time
+import rclpy
+from clover_peripherals.clover_client import CloverClient
+
+rclpy.init()              # Подключаемся к ROS 2
+clover = CloverClient()   # Создаём клиент
+try:
+    clover.navigate_wait(z=1, frame_id='body', auto_arm=True)  # Взлетаем на 1 м
+    try:
+        angle = math.radians(30)                   # Переводим градусы в радианы
+        r = clover.set_yaw(angle, frame_id='body')  # Задаём поворот
+        print(r.success, r.message)
+        time.sleep(2)                               # Даём время на поворот
+    finally:
+        if rclpy.ok():
+            clover.land_wait()  # Пробуем сесть и при ошибке маршрута
+finally:
+    clover.destroy_node()  # Освобождаем узел
+    rclpy.try_shutdown()   # Завершаем работу с ROS 2</code></pre></div>
+
+</details>
+
+<h3 id="set_yaw_rate"><code>set_yaw_rate</code></h3>
+
+<p>Задаёт скорость поворота. Для остановки передайте ноль. В режиме <code>set_attitude</code> узел отклонит эту команду.</p>
+
+<div class="code-block signature"><div class="code-head"><span>text</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>set_yaw_rate(yaw_rate)</code></pre></div>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Параметр</th><th>По умолчанию</th><th>Ед.</th><th>Значение</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>yaw_rate</code></td><td>обязательно</td><td>рад/с</td><td>Угловая скорость поворота по курсу.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Сервис <code>/set_yaw_rate</code> возвращает <code>SetYawRate.Response</code>. Поля <code>success</code> и <code>message</code> сообщают, принял ли узел команду.</p>
+
+<details><summary>Вращаться две секунды и остановиться</summary>
+
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import time
+import rclpy
+from clover_peripherals.clover_client import CloverClient
+
+rclpy.init()              # Подключаемся к ROS 2
+clover = CloverClient()   # Создаём клиент
+try:
+    clover.navigate_wait(z=1, frame_id='body', auto_arm=True)  # Взлетаем на 1 м
+    try:
+        r = clover.set_yaw_rate(0.2)             # Поворот влево
+        if r.success:
+            time.sleep(2)                        # Держим скорость 2 с
+            print(clover.set_yaw_rate(0).success)  # Останавливаем вращение
+        else:
+            print(r.message)
+    finally:
+        if rclpy.ok():
+            clover.land_wait()  # Пробуем сесть и при ошибке маршрута
+finally:
+    clover.destroy_node()  # Освобождаем узел
+    rclpy.try_shutdown()   # Завершаем работу с ROS 2</code></pre></div>
+
+</details>
+
+<h2 id="global">Географические координаты</h2>
+
+<h3 id="navigate_global"><code>navigate_global</code></h3>
+
+<p>Задаёт точку по широте и долготе. Нужны свежие локальная и глобальная позиции. Узел переводит широту и долготу в локальные координаты. Высота и курс отсчитываются в <code>frame_id</code>.</p>
+
+<div class="code-block signature"><div class="code-head"><span>text</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>navigate_global(lat, lon, z=0.0, yaw=float('nan'), speed=0.5, frame_id='map', auto_arm=False, timeout_sec=10.0)</code></pre></div>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Параметр</th><th>По умолчанию</th><th>Ед.</th><th>Значение</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>lat</code></td><td>обязательно</td><td>°</td><td>Широта в десятичных градусах.</td></tr>
+    <tr><td><code>lon</code></td><td>обязательно</td><td>°</td><td>Долгота в десятичных градусах.</td></tr>
+    <tr><td><code>z</code></td><td><code>0.0</code></td><td>м</td><td>Высота в выбранной системе. В <code>map</code> это локальная Z, а не высота GPS.</td></tr>
+    <tr><td><code>yaw</code></td><td><code>float('nan')</code></td><td>рад</td><td>Курс относительно оси X. Положительное направление против часовой стрелки при взгляде сверху.</td></tr>
+    <tr><td><code>speed</code></td><td><code>0.5</code></td><td>м/с</td><td>Скорость перемещения цели. При 0 узел берёт штатные 0,5 м/с. Отрицательное значение вызовет отказ.</td></tr>
+    <tr><td><code>frame_id</code></td><td><code>'map'</code></td><td>имя</td><td><a href="frames.html">Система координат</a>. Пустая строка означает <code>map</code>.</td></tr>
+    <tr><td><code>auto_arm</code></td><td><code>False</code></td><td>флаг</td><td><code>True</code> запрашивает OFFBOARD и включение моторов. При <code>False</code> дрон уже должен быть вооружён в OFFBOARD.</td></tr>
+    <tr><td><code>timeout_sec</code></td><td><code>10.0</code></td><td>с</td><td>Общее время поиска сервиса и ожидания его ответа.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Сервис <code>/navigate_global</code> возвращает <code>NavigateGlobal.Response</code>. <code>success</code> и <code>message</code> относятся к приёму цели. Ожидания прибытия нет.</p>
+
+<p>Проверяйте в симуляторе с GPS и уже активным OFFBOARD. Чтобы не отправлять дрон по чужим координатам, пример берёт текущие широту, долготу и локальную высоту.</p>
+
+<details><summary>Передать текущие координаты в симуляторе</summary>
+
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import math
+import rclpy
+from clover_peripherals.clover_client import CloverClient
+
+rclpy.init()              # Подключаемся к ROS 2
+clover = CloverClient()   # Создаём клиент
+try:
+    t = clover.get_telemetry()  # Получаем координаты в map и GPS
+    if t.connected and t.armed and t.mode == 'OFFBOARD':
+        if all(math.isfinite(v) for v in (t.lat, t.lon, t.z)):
+            r = clover.navigate_global(t.lat, t.lon, z=t.z)  # Текущая точка
+            print(r.success, r.message)
+        else:
+            print('Нет координат')
+    else:
+        print('Нужен полёт в OFFBOARD')
+finally:
+    clover.destroy_node()  # Освобождаем узел
+    rclpy.try_shutdown()   # Завершаем работу с ROS 2</code></pre></div>
+
+</details>
+
+<h2 id="thrust">Ориентация, угловые скорости и тяга</h2>
+
+<div class="callout warn"><strong>Только для изолированного симулятора</strong>
+<code>set_attitude</code> и <code>set_rates</code> заменяют управление позицией прямой командой тяги. Значение <code>thrust=0.5</code> не гарантирует зависания. Дрон может резко набрать высоту или упасть. Отключите реальный контроллер от тестовой системы.</div>
+
+<h3 id="set_attitude"><code>set_attitude</code></h3>
+
+<p>Задаёт крен, тангаж, курс и тягу. Параметр <code>frame_id</code> задаёт систему отсчёта курса.</p>
+
+<div class="code-block signature"><div class="code-head"><span>text</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>set_attitude(roll=0.0, pitch=0.0, yaw=0.0, thrust=0.5, frame_id='body', auto_arm=False)</code></pre></div>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Параметр</th><th>По умолчанию</th><th>Ед.</th><th>Значение</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>roll</code></td><td><code>0.0</code></td><td>рад</td><td>Крен вокруг X.</td></tr>
+    <tr><td><code>pitch</code></td><td><code>0.0</code></td><td>рад</td><td>Тангаж вокруг Y.</td></tr>
+    <tr><td><code>yaw</code></td><td><code>0.0</code></td><td>рад</td><td>Курс относительно оси X. Положительное направление против часовой стрелки при взгляде сверху.</td></tr>
+    <tr><td><code>thrust</code></td><td><code>0.5</code></td><td>доля</td><td>Прямая команда тяги, обычно от 0 до 1. Высота автоматически не удерживается.</td></tr>
+    <tr><td><code>frame_id</code></td><td><code>'body'</code></td><td>имя</td><td>Система для курса. Крен и тангаж задаются непосредственно.</td></tr>
+    <tr><td><code>auto_arm</code></td><td><code>False</code></td><td>флаг</td><td><code>True</code> запрашивает OFFBOARD и включение моторов. При <code>False</code> дрон уже должен быть вооружён в OFFBOARD.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Сервис <code>/set_attitude</code> возвращает <code>SetAttitude.Response</code>. Поля <code>success</code> и <code>message</code> сообщают, принял ли узел команду.</p>
+
+<h3 id="set_rates"><code>set_rates</code></h3>
+
+<p>Задаёт вращение вокруг осей корпуса и тягу. Нулевые скорости сами по себе не выравнивают наклон.</p>
+
+<div class="code-block signature"><div class="code-head"><span>text</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>set_rates(roll_rate=0.0, pitch_rate=0.0, yaw_rate=0.0, thrust=0.5, auto_arm=False)</code></pre></div>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Параметр</th><th>По умолчанию</th><th>Ед.</th><th>Значение</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>roll_rate</code></td><td><code>0.0</code></td><td>рад/с</td><td>Угловая скорость крена.</td></tr>
+    <tr><td><code>pitch_rate</code></td><td><code>0.0</code></td><td>рад/с</td><td>Угловая скорость тангажа.</td></tr>
+    <tr><td><code>yaw_rate</code></td><td><code>0.0</code></td><td>рад/с</td><td>Угловая скорость поворота по курсу.</td></tr>
+    <tr><td><code>thrust</code></td><td><code>0.5</code></td><td>доля</td><td>Прямая команда тяги, обычно от 0 до 1. Высота автоматически не удерживается.</td></tr>
+    <tr><td><code>auto_arm</code></td><td><code>False</code></td><td>флаг</td><td><code>True</code> запрашивает OFFBOARD и включение моторов. При <code>False</code> дрон уже должен быть вооружён в OFFBOARD.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Сервис <code>/set_rates</code> возвращает <code>SetRates.Response</code>. Поля <code>success</code> и <code>message</code> сообщают, принял ли узел команду.</p>
+
+<p>В примере для симулятора оба запроса отправляются только при выключенных моторах. Оставьте <code>auto_arm=False</code>. На земле каждая команда должна вернуть <code>success=False</code> с причиной отказа. Так можно проверить формат вызовов без полёта.</p>
+
+<details><summary>Проверить формат двух команд в симуляторе</summary>
+
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import rclpy
+from clover_peripherals.clover_client import CloverClient
+
+rclpy.init()              # Подключаемся к ROS 2
+clover = CloverClient()   # Создаём клиент
+try:
+    t = clover.get_telemetry()          # Сначала проверяем состояние
+    if t.connected and not t.armed:
+        a = clover.set_attitude(roll=0, pitch=0, thrust=0)  # Без запуска
+        print(a.success, a.message)
+        b = clover.set_rates(yaw_rate=0, thrust=0)          # Без запуска
+        print(b.success, b.message)
+finally:
+    clover.destroy_node()  # Освобождаем узел
+    rclpy.try_shutdown()   # Завершаем работу с ROS 2</code></pre></div>
+
+</details>
+
+<h2 id="errors">Если команда не выполнена</h2>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Что произошло</th><th>Что проверить</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>success=False</code></td><td>Прочитайте <code>message</code>. Убедитесь, что есть связь, локальная позиция, нужная система координат и режим.</td></tr>
+    <tr><td><code>RuntimeError</code> в <code>navigate_wait</code> или <code>land_wait</code></td><td>Команда отклонена, пропала связь, сменился режим или при полёте исчезли координаты цели либо отключились моторы. Проверьте состояние PX4.</td></tr>
+    <tr><td><code>TimeoutError</code></td><td>Клиент не дождался сервиса, ответа или результата. Не повторяйте команду вслепую, она могла уже выполниться.</td></tr>
+    <tr><td><code>ValueError</code> в методе ожидания</td><td><code>timeout_sec</code> должен быть конечным числом больше нуля.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Для проверки на земле попробуйте прочитать телеметрию с коротким лимитом времени.</p>
+
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import rclpy
+from clover_peripherals.clover_client import CloverClient
+
+rclpy.init()              # Подключаемся к ROS 2
+clover = CloverClient()   # Создаём клиент
+try:
+    try:
+        print(clover.get_telemetry(timeout_sec=2).mode)  # Ждём до 2 с
+    except TimeoutError as error:
+        print('Проверьте службу clover:', error)          # Показываем причину
+finally:
+    clover.destroy_node()  # Освобождаем узел
+    rclpy.try_shutdown()   # Завершаем работу с ROS 2</code></pre></div>
+
+<h2 id="compat">Совместимость с rospy и clover.flight</h2>
+
+<p>Функции <code>clover.flight</code> используют <code>rospy.ServiceProxy</code>. Для них действуют те же единицы и критерии прибытия и посадки. Важное отличие у <code>navigate_wait</code> в старых скриптах касается значения <code>frame_id</code> по умолчанию.</p>
+
+<div class="code-block signature"><div class="code-head"><span>text</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>navigate_wait(x=0.0, y=0.0, z=0.0, yaw=math.nan, speed=0.5, frame_id='', auto_arm=False, tolerance=0.2, *, timeout_sec=60.0)
+land_wait(*, timeout_sec=30.0)</code></pre></div>
+
+<p>Пустой <code>frame_id</code> у функции означает <code>map</code>. Для взлёта явно передавайте <code>frame_id='body'</code>. Сервисные ошибки слоя совместимости могут вызвать <code>rospy.ServiceException</code>. <a href="programming.html#compat">Полный сценарий для v0.24 и v0.25</a>.</p>
 
         <nav class="docs-pager" aria-label="Навигация по страницам">
           <a class="pager-link prev" href="programming.html"><small>← Назад</small><strong>Программирование на ROS 2</strong></a>

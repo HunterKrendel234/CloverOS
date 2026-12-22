@@ -45,67 +45,55 @@
 
       <main class="docs-content">
         <h1>Скачивание и установка образа</h1>
-        <p class="docs-lead">Где скачать готовый образ CloverOS для Raspberry Pi 4B, как записать его на microSD и выполнить первый вход.</p>
-        
-<p><strong>Простыми словами.</strong> Готовый образ содержит Ubuntu, ROS 2 и панель. Запишите его на microSD, вставьте карту в Raspberry Pi и включите питание.</p>
+<p class="docs-lead">Образ содержит систему, программы управления дроном и локальную документацию. Для установки нужны компьютер, картридер и microSD.</p>
 
-<h2>1. Где скачать образ</h2>
-<p>Готовые сборки публикуются автоматически через GitHub Actions в разделе релизов:</p>
-<ul>
-  <li>Релизы: <a href="https://github.com/HunterKrendel234/CloverOS/releases" target="_blank" rel="noopener">github.com/HunterKrendel234/CloverOS/releases</a></li>
-  <li>Файлы в релизе: <code>clover-rpi4b-vX.Y.Z.img.xz</code> (образ) и <code>clover-rpi4b-vX.Y.Z.sha256</code> (контрольная сумма).</li>
-</ul>
+<h2>Скачайте образ и проверьте файл</h2>
 
-<div class="callout tip">
-  <strong>Рекомендуемое оборудование</strong>
-  Raspberry Pi 4 Model B (2 GB RAM и выше), microSD от 16 GB (Class 10 / U1 / A1), широкоугольная CSI-камера OV5647 (fisheye), лазерный дальномер VL53L1X (I2C) и полётный контроллер PX4, подключённый к UART0 (<code>/dev/ttyAMA0</code>, 921600 бод).
-</div>
+<p>На компьютере с интернетом откройте <a href="https://github.com/HunterKrendel234/CloverOS/releases" target="_blank" rel="noopener">релизы CloverOS</a>. Из одной версии скачайте <code>clover-rpi4b-….img.xz</code> и <code>clover-rpi4b-….sha256</code>. Оставьте в папке только эту пару. Архив исходного кода для записи не подходит.</p>
 
-<h2>2. Проверка контрольной суммы и запись на microSD</h2>
-<p>Скачайте оба файла в одну папку. Подставьте имя своего релиза. В PowerShell сравните полученную строку хеша со строкой в файле <code>.sha256</code>.</p>
-<p>Linux</p>
-<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div><pre><code>sha256sum -c clover-rpi4b-v1.0.0.sha256</code></pre></div>
-<p>macOS</p>
-<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div><pre><code>shasum -a 256 -c clover-rpi4b-v1.0.0.sha256</code></pre></div>
-<p>Windows PowerShell</p>
-<div class="code-block"><div class="code-head"><span>text</span><button class="code-copy" type="button">Копировать</button></div><pre><code>Get-FileHash .\clover-rpi4b-v1.0.0.img.xz -Algorithm SHA256</code></pre></div>
+<p>Контрольная сумма помогает заметить повреждение загрузки. Откройте терминал в папке с файлами. В Windows PowerShell сравните две строки из вывода без учёта регистра. В файле после суммы указано имя архива.</p>
+
+<div class="code-block"><div class="code-head"><span>text</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>Get-FileHash -Algorithm SHA256 .\*.img.xz | Select-Object -ExpandProperty Hash
+Get-Content .\*.sha256</code></pre></div>
+
+<p>В Linux проверку выполнит <code>sha256sum</code>. В macOS используйте вторую команду. Продолжайте только при результате <code>OK</code>.</p>
+
+<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code># Linux
+sha256sum -c *.sha256
+
+# macOS
+shasum -a 256 -c *.sha256</code></pre></div>
+
+<h2>Запишите microSD</h2>
+
+<div class="callout warn"><strong>Сохраните данные с карты</strong>
+Запись образа стирает прежнее содержимое выбранного накопителя. Проверьте имя и объём карты перед подтверждением.</div>
+
 <ol>
-  <li>Выберите microSD, с которой можно стереть данные. Запись образа удалит её содержимое.</li>
-  <li>Откройте <strong>Raspberry Pi Imager</strong> или <strong>balenaEtcher</strong>.</li>
-  <li>Выберите файл <code>clover-rpi4b-*.img.xz</code> напрямую (распаковывать не нужно).</li>
-  <li>В Raspberry Pi Imager откажитесь от OS Customisation (<strong>«Нет»</strong>) — пользователь, хостнейм и сеть уже настроены.</li>
-  <li>При желании сразу после записи отредактируйте <code>clover-wifi.ini</code> на разделе <code>system-boot</code>, чтобы дрон подключился к вашему роутеру при первом включении.</li>
+  <li>Откройте Raspberry Pi Imager и выберите собственный образ. Укажите файл <code>.img.xz</code> и нужную microSD.</li>
+  <li>Запишите образ без дополнительных настроек пользователя и сети. Дождитесь проверки записи.</li>
+  <li>Если нужен домашний роутер, измените <a href="wifi.html#ini">clover-wifi.ini</a> на загрузочном разделе. Извлеките карту безопасно.</li>
+  <li>При отключённом питании вставьте карту в Raspberry Pi. Снимите винты и подайте питание. Служба <code>clover-growroot</code> расширит корневую файловую систему при первом запуске.</li>
 </ol>
 
-<h2>3. Первый запуск и доступ</h2>
-<p>При первой загрузке служба <code>clover-growroot</code> автоматически расширит файловую систему на весь объём SD-карты. Дождитесь появления сети <code>clover-XXXX</code>, подключитесь к ней и откройте <code>http://192.168.11.1/</code>. Если вы заранее указали роутер, подключите компьютер к той же сети и откройте <code>http://clover.local/</code> или IP-адрес дрона из списка устройств роутера.</p>
-<div class="table-wrap">
-  <table>
-    <thead><tr><th>Параметр</th><th>Значение по умолчанию</th></tr></thead>
-    <tbody>
-      <tr><td>Логин / пароль SSH и веб-терминала</td><td><code>clover</code> / <code>clover</code></td></tr>
-      <tr><td>Имя хоста (mDNS)</td><td><code>clover.local</code></td></tr>
-      <tr><td>Адрес и пароль точки доступа Wi-Fi</td><td><code>192.168.11.1</code> / <code>cloverwifi</code> (сеть <code>clover-XXXX</code>)</td></tr>
-    </tbody>
-  </table>
-</div>
+<h2>Первый вход</h2>
 
-<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div><pre><code>ssh clover@192.168.11.1
-# или по mDNS:
-ssh clover@clover.local
+<p>Подключитесь к сети дрона с паролем <code>cloverwifi</code> и откройте <code>http://192.168.11.1/</code>. Веб-терминал запускает вход в учётную запись <code>clover</code>. Начальный пароль <code>clover</code>. Для входа по SSH выполните на компьютере следующую команду.</p>
 
-# Смена пароля пользователя clover:
-passwd</code></pre></div>
+<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>ssh clover@192.168.11.1</code></pre></div>
 
-<h2>4. Структура домашнего каталога <code>/home/clover</code></h2>
-<ul>
-  <li><code>~/clover_ws</code> — собранный ROS 2 Jazzy workspace (<code>src/</code> и <code>install/</code>).</li>
-  <li><code>~/clover.yaml</code> — симлинк на главный файл конфигурации стека.</li>
-  <li><code>~/maps/</code> — симлинк на каталог с картами ArUco (<code>map.txt</code>, <code>cmit.txt</code> и др.).</li>
-  <li><code>~/camera_info/</code> — симлинк на калибровки камеры (<code>fisheye_cam_960x720.yaml</code>).</li>
-  <li><code>~/examples/</code> — готовые примеры программ на ROS 2.</li>
-  <li><code>~/clever-show/</code> — конфигурация клиента шоу дронов (<code>client.ini</code>).</li>
-</ul>
+<p>На дроне смените пароль, проверьте версию и откройте список готовых примеров. Папка <code>~/examples/</code> содержит в том числе полётные программы. Прочитайте файл перед запуском.</p>
+
+<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>passwd
+cat /etc/clover-version
+ls ~/examples/
+ros2 run clover_peripherals selfcheck</code></pre></div>
+
+<p>Домашний каталог пользователя <code>clover</code> можно записать как <code>~</code>. Файлы <code>~/clover.yaml</code>, <code>~/maps</code>, <code>~/examples</code> и <code>~/camera_info</code> ведут в установленный пакет <code>clover_bringup</code>. Перед обновлением сохраните свои изменения отдельно.</p>
 
         <nav class="docs-pager" aria-label="Навигация по страницам">
           <a class="pager-link prev" href="index.html"><small>← Назад</small><strong>Обзор CloverOS</strong></a>

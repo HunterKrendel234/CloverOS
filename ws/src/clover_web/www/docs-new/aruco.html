@@ -45,178 +45,172 @@
 
       <main class="docs-content">
         <h1>Визуальные маркеры (ArUco)</h1>
-        <p class="docs-lead">Печать маркеров, генерация карт через genmap, настройка в ~/clover.yaml, чтение топиков ArUco и динамические параметры в ROS 2.</p>
-        
-<p><strong>Простыми словами.</strong> Метки ArUco похожи на пронумерованные квадраты. Камера читает номер метки, а CloverOS сверяет его с картой и вычисляет положение дрона. Передача этой оценки в PX4 называется VPE (Vision Position Estimate). С ней полётный контроллер может удерживать позицию в помещении.</p>
+<p class="docs-lead">ArUco распознаёт чёрно-белые квадратные метки по номерам. Если известны размеры и расположение меток, по кадру можно определить положение дрона на карте.</p>
 
-<div class="callout tip">
-  <strong>Печать маркеров</strong>
-  Всегда печатайте маркеры на матовой бумаге — глянец даёт блики и резко снижает дальность распознавания. По умолчанию используется словарь OpenCV <code>DICT_4X4_250</code> (<code>dictionary: 2</code>).
-</div>
+<h2 id="map">Создайте карту 10×12</h2>
 
-<h2>1. Генерация карты маркеров (<code>genmap</code>)</h2>
-<p>Синтаксис утилиты <code>genmap</code> (или <code>ros2 run aruco_pose genmap.py</code>) повторяет оригинал v0.25: по умолчанию нумерация идёт <strong>сверху вниз, слева направо</strong> (<code>--top-left</code>):</p>
-<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div><pre><code># Сетка 10×10, маркеры 0.33 м, шаг 1 м, начиная с ID 0 -&gt; ~/maps/map.txt
-genmap 0.33 10 10 1 1 0 -o ~/maps/map.txt
+<p>В этой сетке 10 столбцов и 12 рядов, всего 120 меток с номерами от 0 до 119. Распечатайте метки из словаря <code>DICT_4X4_250</code> на матовой бумаге. Сторона чёрного квадрата без белого поля должна быть 18 см. Разложите метки на полу в одной ориентации с шагом 50 см между центрами по обеим осям.</p>
 
-# Сетка 10×12, маркеры 0.18 м, шаг 0.5 м -&gt; ~/maps/map1.txt
-ros2 run aruco_pose genmap.py 0.18 10 12 0.5 0.5 0 -o ~/maps/map1.txt
+<div class="callout tip"><strong>Сохраните карту отдельно</strong>
+Штатная <code>~/maps/map.txt</code> содержит метки 1, 2, 3 и 4 со стороной 0,33 м. Для новой сетки используйте <code>~/maps/pair.txt</code>. Если такой файл уже есть, команда перезапишет его.</div>
 
-# Обратная нумерация (снизу вверх) и смещение начала координат
-genmap 0.33 4 4 1 1 0 --bottom-left --x0 0.5 --y0 0.5 -o ~/maps/custom.txt</code></pre></div>
+<p>В команде <code>genmap</code> укажите по порядку сторону метки в метрах, число столбцов и рядов, расстояния между центрами по X и Y в метрах и номер первой метки. Ключ <code>-o</code> задаёт имя файла. Команда <code>cat</code> покажет всю карту.</p>
 
-<h3>Формат файла карты (<code>~/maps/*.txt</code>)</h3>
-<p>Каждая строка содержит от 4 до 8 колонок (<code>z</code> и углы поворота необязательны, по умолчанию <code>0</code>):</p>
-<div class="code-block"><div class="code-head"><span>text</span><button class="code-copy" type="button">Копировать</button></div><pre><code># id    length  x    y    z    rot_z  rot_y  rot_x
-0       0.33    0    1    0    0      0      0
-1       0.33    1    1    0    0      0      0
-2       0.33    0    0    0    0      0      0
-3       0.33    1    0    0    0      0      0</code></pre></div>
+<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code># length x y dist_x dist_y start_id
+genmap 0.18 10 12 0.5 0.5 0 -o ~/maps/pair.txt
+cat ~/maps/pair.txt</code></pre></div>
 
-<h2 id="enable-aruco">2. Настройка ArUco в <code>~/clover.yaml</code></h2>
-<p>По умолчанию <code>aruco</code>, <code>aruco_detect</code>, <code>aruco_map</code> и <code>aruco_vpe</code> выключены. Это экономит CPU и оставляет Optical Flow активным. Для полёта по карте измените значения в существующих секциях <code>features:</code> и <code>aruco:</code>, сохраните файл и перезапустите стек.</p>
-<div class="code-block"><div class="code-head"><span>yaml</span><button class="code-copy" type="button">Копировать</button></div><pre><code>features:
-  aruco: true          # общий переключатель
-  aruco_detect: true   # одиночные маркеры (фреймы aruco_N)
-  aruco_map: true      # карта маркеров (фрейм aruco_map)
-  aruco_vpe: true      # передавать положение по карте в PX4
+<p>Ниже показаны выбранные строки из <code>pair.txt</code>. Нумерация идёт слева направо, начиная с верхнего ряда. Начало координат находится внизу слева, в центре метки 110. Поэтому у метки 0 координата Y равна 5,5 м, а у метки 110 она равна нулю.</p>
+
+<div class="code-block"><div class="code-head"><span>text</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code># id  length  x    y    z  rot_z  rot_y  rot_x
+0     0.18    0    5.5  0  0      0      0
+1     0.18    0.5  5.5  0  0      0      0
+9     0.18    4.5  5.5  0  0      0      0
+10    0.18    0    5    0  0      0      0
+36    0.18    3    4    0  0      0      0
+37    0.18    3.5  4    0  0      0      0
+110   0.18    0    0    0  0      0      0
+119   0.18    4.5  0    0  0      0      0</code></pre></div>
+
+<p>В каждой строке обязательны номер, длина стороны и координаты центра X и Y. Если не указать высоту Z и углы поворота вокруг Z, Y и X, они будут равны нулю. Углы задаются в радианах. Ключ <code>--bottom-left</code> начинает нумерацию с нижнего ряда, а <code>--x0</code> и <code>--y0</code> смещают сетку.</p>
+
+<h2 id="enable-aruco">Включите ArUco</h2>
+
+<p>Изначально <code>features.aruco: false</code>, <code>aruco_detect: true</code>, <code>aruco_map: false</code> и <code>aruco_vpe: false</code>. Общий переключатель блокирует даже включённый детектор. Для одних номеров включите <code>aruco</code> при работающей камере. Для полёта по карте измените существующие строки <code>~/clover.yaml</code> по образцу.</p>
+
+<div class="code-block"><div class="code-head"><span>yaml</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>features:
+  camera: true
+  aruco: true
+  aruco_detect: true
+  aruco_map: true
+  aruco_vpe: true
 
 aruco:
-  map: map.txt         # файл карты из ~/maps/
-  length: 0.33         # размер одиночных маркеров (м)
-  placement: floor     # floor (пол) или ceiling (потолок — автоматически включает flip_vertical)
-  dictionary: 2        # 2 = DICT_4X4_250
-  known_vertical: map  # выравнивание вертикали по фрейму map</code></pre></div>
-<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div><pre><code>sudo systemctl restart clover</code></pre></div>
+  map: pair.txt
+  length: 0.18
+  placement: floor
+  dictionary: 2
+  known_vertical: map</code></pre></div>
 
-<p>Проверить визуализацию карты с цветными осями <strong>X/Y/Z</strong> можно на вкладках <strong>«Обзор»</strong> и <strong>«3D визуализация»</strong>, а распознавание маркеров в реальном времени — через поток <code>aruco detect debug</code>.</p>
+<p><code>aruco.map</code> по умолчанию равен <code>map.txt</code>. В примере выбран <code>pair.txt</code>. Для меток карты детектор берёт размер из файла <code>pair.txt</code>. Параметр <code>aruco.length</code> задаёт сторону одиночных меток вне карты. По умолчанию это <code>0.22</code> м. В примере для них тоже выбрано <code>0.18</code> м. <code>dictionary: 2</code> означает <code>DICT_4X4_250</code>. Для потолка предусмотрено <code>placement: ceiling</code>. Этот маршрут рассчитан на пол.</p>
 
-<h3 id="first-hover">Первое висение в Position (POSCTL)</h3>
+<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>sudo systemctl restart clover
+ros2 topic echo /aruco_detect/markers --once --qos-reliability best_effort</code></pre></div>
+
+<h2 id="markers">Прочитайте номера в Python</h2>
+
+<p>В сообщении <code>MarkerArray</code> лежит список меток одного кадра. Слой <a href="programming.html#compat">rospy</a> сам подбирает параметры подписки. Пустой список означает, что в полученном кадре нет распознанных меток. Если сообщения нет 3 с, ожидание завершится ошибкой.</p>
+
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import rospy
+from clover_msgs.msg import MarkerArray
+
+rospy.init_node('markers')  # Запускаем узел через слой совместимости
+try:
+    msg = rospy.wait_for_message('/aruco_detect/markers', MarkerArray, timeout=3)
+    print([m.id for m in msg.markers])  # Выводим номера из одного кадра
+finally:
+    rospy.signal_shutdown('Готово')  # Закрываем узел</code></pre></div>
+
+<p>Загруженный список меток хранится отдельно от наблюдений камеры. Проверьте, что в <code>/aruco_map/map</code> загружены все 120 меток, включая 36 и 37 для примера полёта. <code>transient_local</code> позволяет получить последнее сохранённое сообщение.</p>
+
+<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>ros2 topic echo /aruco_map/map --once --qos-durability transient_local</code></pre></div>
+
+<h2 id="vpe">Как PX4 получает координаты</h2>
+
+<p>VPE означает оценку положения по изображению. При включённом <code>aruco_vpe</code> узел читает <code>/aruco_map/pose</code>, связывает <code>aruco_map_detected</code> с локальной системой и передаёт результат в <code>/mavros/vision_pose/pose</code>. Система <code>aruco_map</code> служит для полётных команд.</p>
+
+<div class="code-block"><div class="code-head"><span>yaml</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>vpe_publisher:
+  offset_timeout: 3.0
+  offset_init_samples: 3
+  offset_init_max_jump: 0.35
+  offset_init_max_yaw_jump: 0.35
+  offset_init_max_gap: 0.5
+  max_pose_jump: 0.5
+  max_jump_speed: 5.0</code></pre></div>
+
+<p>Узел <code>vpe_publisher</code> связывает координаты карты с локальной системой PX4. Он сравнивает соседние наблюдения и фиксирует привязку по последнему кадру согласованной серии. При слишком большом сдвиге, повороте или перерыве отсчёт начинается заново.</p>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Параметр</th><th>По умолчанию</th><th>Как работает</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>offset_init_samples</code></td><td>3</td><td>Число последовательных наблюдений. Значение 1 позволяет сразу принять первый кадр.</td></tr>
+    <tr><td><code>offset_init_max_jump</code></td><td>0,35 м</td><td>Допустимое смещение между соседними кадрами при привязке.</td></tr>
+    <tr><td><code>offset_init_max_yaw_jump</code></td><td>0,35 рад</td><td>Допустимое изменение курса, примерно 20°.</td></tr>
+    <tr><td><code>offset_init_max_gap</code></td><td>0,5 с</td><td>Допустимый интервал между наблюдениями при привязке.</td></tr>
+    <tr><td><code>offset_timeout</code></td><td>3,0 с</td><td>После более долгого перерыва узел подтверждает привязку заново.</td></tr>
+    <tr><td><code>max_pose_jump</code></td><td>0,5 м</td><td>Базовый допуск смещения после привязки. Ноль отключает фильтр скачков.</td></tr>
+    <tr><td><code>max_jump_speed</code></td><td>5,0 м/с</td><td>Допуск растёт с интервалом от последней принятой позиции.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Например, за 0,1 с допускается <code>0.5 + 5.0 × 0.1 = 1.0</code> м. Наблюдение со сдвигом больше метра узел отбросит. Это проверка измерений. Скорость полёта задаётся отдельно.</p>
+
+<h2 id="first-hover">Первое зависание в Position</h2>
+
 <ol>
-  <li>Разложите матовые метки на ровном, хорошо освещённом полу. Номера, размеры и расположение должны совпадать с файлом карты в <code>~/maps/</code>. Проверьте резкость в потоке HD и рамки в <code>aruco detect debug</code>.</li>
-  <li>Убедитесь, что <a href="#enable-aruco">включили все четыре параметра ArUco</a> и перезапустили <code>clover</code>. CloverOS отправляет оценку положения и курса по карте в <code>/mavros/vision_pose/pose</code>. Пока поступают свежие данные VPE, Optical Flow временно уступает ему.</li>
-  <li>В QGroundControl откройте параметры PX4. В <code>EKF2_EV_CTRL</code> включите <strong>Horizontal position</strong> (бит 0) и <strong>Yaw</strong> (бит 3). Если установлены только эти два флага, значение равно <code>9</code>. На старых PX4 с <code>EKF2_AID_MASK</code> включите флаги <em>vision position</em> и <em>vision yaw</em> (биты 3 и 4), сохранив параметры других используемых датчиков. Для Position также нужен рабочий источник высоты.</li>
-  <li>Пройдите <a href="config.html#selfcheck">selfcheck</a> и проверьте в «3D визуализация», что дрон отображается над нужным участком карты. Убедитесь в QGroundControl, что PX4 получает стабильную локальную позицию, и назначьте режим <strong>Position</strong> на переключатель пульта.</li>
-  <li>На свободной площадке над метками выберите <strong>Position</strong> (<code>POSCTL</code>) на пульте, взлетите вручную на небольшую высоту и отпустите стики горизонтального движения. Дрон должен удерживать место. Если он заметно дрейфует или теряет метки, посадите его и проверьте карту, освещение и параметры PX4 перед автономным полётом.</li>
+  <li>На земле проверьте границы и номера в потоке <code>aruco detect debug</code>. Карта в «Обзоре» показывает раскладку из файла, даже если камера сейчас не видит метки.</li>
+  <li>Проверьте <code>/aruco_map/pose</code> и <code>/mavros/vision_pose/pose</code>. В «3D визуализации» выберите ArUco Map и убедитесь, что перемещение корпуса совпадает с движением модели.</li>
+  <li>Выполните <a href="config.html#selfcheck">selfcheck</a>. Убедитесь, что PX4 принимает внешнюю позицию. В свободной зоне проверьте устойчивое ручное зависание в POSCTL. Если дрон дрейфует, посадите его и проверьте размеры меток, ориентацию камеры и освещение.</li>
 </ol>
 
-<h2>3. Подписка на маркеры из Python (ROS 2)</h2>
-<p>Узел <code>aruco_detect</code> публикует найденные маркеры в <code>/aruco_detect/markers</code> (<code>clover_msgs/msg/MarkerArray</code>, QoS <code>qos_profile_sensor_data</code>):</p>
-<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div><pre><code>#!/usr/bin/env python3
+<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>ros2 topic hz /aruco_map/pose
+# После Ctrl+C проверьте второй поток
+ros2 topic hz /mavros/vision_pose/pose</code></pre></div>
+
+<h2 id="flight">От метки 36 к метке 37</h2>
+
+<p>Метки 36 и 37 находятся в четвёртом ряду сверху. В системе <code>aruco_map</code> центр метки 36 имеет координаты <code>(3, 4)</code> м, а центр метки 37 находится на 0,5 м правее, в точке <code>(3.5, 4)</code> м.</p>
+
+<p>Поставьте дрон над меткой 36. Сначала дрон взлетает в <code>body</code> прямо над местом старта. Это даёт камере обзор и время на привязку. Координаты метки отсчитываются от её центра, поэтому полёт сразу к ней с земли может начаться со смещения вбок.</p>
+
+<div class="callout warn"><strong>Проверьте зону посадки</strong>
+Освободите весь путь между метками и место под дроном. Убедитесь, что карта видна на высоте 1 м и координаты устойчивы. <code>Ctrl+C</code> прерывает Python. Узел <code>simple_offboard</code> работает отдельно и может продолжать отправлять последнюю цель. Завершение программы и тайм-аут сами по себе не вызывают посадку. Если скрипт прервался в воздухе, возьмите управление с пульта.</div>
+
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import math
 import rclpy
-from rclpy.executors import ExternalShutdownException
-from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
-from clover_msgs.msg import MarkerArray
+from clover_peripherals.clover_client import CloverClient
 
-
-class ArucoWatcher(Node):
-    def __init__(self) -&gt; None:
-        super().__init__(&quot;aruco_watcher&quot;)
-        self.create_subscription(
-            MarkerArray, &quot;/aruco_detect/markers&quot;, self.on_markers, qos_profile_sensor_data
-        )
-
-    def on_markers(self, msg: MarkerArray) -&gt; None:
-        if not msg.markers:
-            return
-        parts = [
-            f&quot;id={m.id} ({m.length:.2f}m) xyz=({m.pose.position.x:.2f}, {m.pose.position.y:.2f}, {m.pose.position.z:.2f})&quot;
-            for m in msg.markers
-        ]
-        self.get_logger().info(&quot;Маркеры: &quot; + &quot; | &quot;.join(parts), throttle_duration_sec=0.5)
-
-
-def main() -&gt; None:
-    rclpy.init()
-    node = ArucoWatcher()
+rclpy.init()              # Подключаемся к ROS 2
+clover = CloverClient()   # Создаём клиент
+try:
+    clover.navigate_wait(z=1, frame_id='body', auto_arm=True)  # Взлетаем на 1 м
     try:
-        rclpy.spin(node)
-    except (KeyboardInterrupt, ExternalShutdownException):
-        pass
+        t = clover.get_telemetry(frame_id='aruco_map')  # Проверяем привязку
+        if t.connected and all(math.isfinite(v) for v in (t.x, t.y, t.z)):
+            clover.navigate_wait(z=1, frame_id='aruco_36')        # Над центром 36
+            clover.navigate_wait(x=3.5, y=4, z=1, frame_id='aruco_map')  # Над 37
+        else:
+            print('Нет координат карты, пропускаем маршрут')
     finally:
-        node.destroy_node()
         if rclpy.ok():
-            rclpy.shutdown()
+            clover.land_wait()  # Пробуем сесть и при ошибке маршрута
+finally:
+    clover.destroy_node()  # Освобождаем узел
+    rclpy.try_shutdown()   # Завершаем работу с ROS 2</code></pre></div>
 
+<p>В системе <code>aruco_36</code> нулевые X и Y означают центр метки 36. Для перелёта к <code>aruco_37</code> программа задаёт координаты её центра в <code>aruco_map</code> и сохраняет высоту 1 м. Если измените сетку или порядок нумерации, возьмите новые X и Y из строки 37 в файле карты. Проверка <code>math.isfinite</code> показывает, что координаты доступны, но не проверяет свежесть кадра.</p>
 
-if __name__ == &quot;__main__&quot;:
-    main()</code></pre></div>
+<h2>Проверка параметров на земле</h2>
 
-<h2>4. Чтение загруженной карты (<code>/aruco_map/map</code>)</h2>
-<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div><pre><code>import rclpy
-from rclpy.executors import ExternalShutdownException
-from rclpy.node import Node
-from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-from clover_msgs.msg import MarkerArray
+<p>У уже запущенного детектора можно временно менять <code>enabled</code>. Настройки на следующую загрузку храните в YAML. Для отдельных размеров детектор предоставляет сервис <code>/aruco_detect/set_length_override</code> типа <code>clover_msgs/srv/SetMarkers</code>.</p>
 
-
-def show_map(msg: MarkerArray) -&gt; None:
-    print(&quot;Метки на карте:&quot;, [marker.id for marker in msg.markers])
-
-
-def main() -&gt; None:
-    rclpy.init()
-    node = Node(&quot;aruco_map_watcher&quot;)
-    try:
-        qos = QoSProfile(
-            depth=1,
-            reliability=ReliabilityPolicy.RELIABLE,
-            durability=DurabilityPolicy.TRANSIENT_LOCAL,
-        )
-        node.create_subscription(MarkerArray, &quot;/aruco_map/map&quot;, show_map, qos)
-        rclpy.spin(node)
-    except (KeyboardInterrupt, ExternalShutdownException):
-        pass
-    finally:
-        node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
-
-
-if __name__ == &quot;__main__&quot;:
-    main()</code></pre></div>
-
-<h2>5. Динамическое управление детектором и размерами маркеров</h2>
-<p>В ROS 2 параметры узла <code>/aruco_detect</code> (<code>enabled</code>, <code>length</code>, <code>estimate_poses</code>, <code>send_tf</code>) можно менять на лету без перезапуска:</p>
-<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div><pre><code># Из терминала
+<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>ros2 param get /aruco_detect length
 ros2 param set /aruco_detect enabled false
-ros2 param set /aruco_detect enabled true
-ros2 param set /aruco_detect length 0.18</code></pre></div>
-
-<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div><pre><code>import rclpy
-from rclpy.executors import ExternalShutdownException
-from rclpy.node import Node
-from clover_msgs.msg import Marker
-from clover_msgs.srv import SetMarkers
-
-
-def main() -&gt; None:
-    rclpy.init()
-    node = Node(&quot;aruco_length_override&quot;)
-    try:
-        client = node.create_client(SetMarkers, &quot;/aruco_detect/set_length_override&quot;)
-        if not client.wait_for_service(timeout_sec=3.0):
-            raise TimeoutError(&quot;Сервис детектора ArUco недоступен&quot;)
-
-        future = client.call_async(SetMarkers.Request(markers=[Marker(id=175, length=0.12)]))
-        rclpy.spin_until_future_complete(node, future, timeout_sec=3.0)
-        if not future.done():
-            raise TimeoutError(&quot;Детектор ArUco не ответил&quot;)
-        result = future.result()
-        if not result.success:
-            raise RuntimeError(result.message)
-        print(&quot;Установлен размер метки 175: 0.12 м&quot;)
-    except (KeyboardInterrupt, ExternalShutdownException):
-        pass
-    finally:
-        node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
-
-
-if __name__ == &quot;__main__&quot;:
-    main()</code></pre></div>
+ros2 param set /aruco_detect enabled true</code></pre></div>
 
         <nav class="docs-pager" aria-label="Навигация по страницам">
           <a class="pager-link prev" href="camera_setup.html"><small>← Назад</small><strong>Настройка камеры</strong></a>

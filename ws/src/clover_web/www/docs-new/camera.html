@@ -45,270 +45,80 @@
 
       <main class="docs-content">
         <h1>Компьютерное зрение (OpenCV)</h1>
-        <p class="docs-lead">Обработка изображений с основной камеры в ROS 2: OpenCV, CvBridge, отладочные потоки, QR-коды, запись видео и HD-стрим для ПК.</p>
-        
-<p><strong>Простыми словами.</strong> Быстрый поток <code>main</code> удобен для обработки движения, а поток <code>HD</code> даёт более чёткий кадр для QR-кода или просмотра с ноутбука. Оба получаются из одного захвата 960×720 (4:3).</p>
+<p class="docs-lead">Для первого снимка нужны камера и несколько строк Python. OpenCV обрабатывает изображение, а cv_bridge превращает сообщение ROS 2 в массив пикселей.</p>
 
-<h2>1. Проверка работы камеры и потоки</h2>
-<p>Убедитесь, что камера включена в <code>~/clover.yaml</code> (<code>features.camera: true</code>). Если изображение не приходит, проверьте физическое подключение шлейфа и наличие камеры в libcamera:</p>
-<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div><pre><code># Проверить частоту кадров в ROS 2
-ros2 topic hz /main_camera/image_raw
+<h2 id="photo">Сохранить снимок</h2>
 
-# Проверка железа (предварительно остановив clover, чтобы освободить камеру)
-sudo systemctl stop clover
-ls -l /dev/video* /dev/media*
-# Если установлена утилита libcamera / rpicam-apps:
-rpicam-hello --list-cameras
-sudo systemctl start clover</code></pre></div>
+<p>Проверьте HD на вкладке «Изображения». Сохраните программу в <code>photo.py</code> и запустите <code>python3 photo.py</code> на Raspberry Pi из папки, куда хотите записать файл. <code>rospy.wait_for_message</code> через <a href="programming.html#compat">слой совместимости</a> ждёт один кадр до 5 с.</p>
 
-<div class="table-wrap">
-  <table>
-    <thead><tr><th>Топик</th><th>Разрешение и FPS</th><th>QoS</th><th>Когда использовать</th></tr></thead>
-    <tbody>
-      <tr><td><code>/main_camera/image_raw</code></td><td><code>320×240</code> @ 30 FPS</td><td><code>qos_profile_sensor_data</code></td><td>Компьютерное зрение, ArUco и Optical Flow</td></tr>
-      <tr><td><code>/main_camera/image_raw_throttled</code></td><td><code>960×720</code> @ 5 FPS</td><td><code>qos_profile_sensor_data</code></td><td>Сырые кадры для QR-кодов на дроне</td></tr>
-      <tr><td><code>/main_camera/image_raw_throttled/compressed</code></td><td><code>960×720</code> @ 5 FPS</td><td><code>qos_profile_sensor_data</code></td><td>JPEG для HD в панели и обработки на ПК</td></tr>
-    </tbody>
-  </table>
-</div>
-
-<h2>2. Подписка на камеру и публикация отладочного топика (без устаревших кадров)</h2>
-<p>В ROS 2 для тяжёлой обработки OpenCV используйте <code>QoSProfile(depth=1, reliability=BEST_EFFORT)</code> (чтобы очередь не копила старые кадры) — это современная замена декоратору <code>@long_callback</code> из ROS 1:</p>
-<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div><pre><code>#!/usr/bin/env python3
-import cv2
-import rclpy
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import cv2
 from cv_bridge import CvBridge
-from rclpy.executors import ExternalShutdownException
-from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+import rospy
 from sensor_msgs.msg import Image
 
+rospy.init_node('photo')  # Запускаем узел через слой совместимости
+try:
+    msg = rospy.wait_for_message('/main_camera/image_raw_throttled', Image, timeout=5)
+    frame = CvBridge().imgmsg_to_cv2(msg, 'bgr8')  # Кадр OpenCV
+    saved = cv2.imwrite('photo.jpg', frame)        # Записываем в текущую папку
+    print('Снимок сохранён:', saved)
+finally:
+    rospy.signal_shutdown('Готово')  # Закрываем узел</code></pre></div>
 
-class ColorDebugNode(Node):
-    def __init__(self) -&gt; None:
-        super().__init__(&quot;cv_color_debug&quot;)
-        self.bridge = CvBridge()
-        self.create_subscription(Image, &quot;/main_camera/image_raw&quot;, self.on_image, qos_profile_sensor_data)
-        self.debug_pub = self.create_publisher(Image, &quot;/cv/debug&quot;, qos_profile_sensor_data)
+<p>Если <code>saved</code> равен <code>False</code>, проверьте права на запись. Если время ожидания истекло, проверьте <a href="camera_setup.html#streams">настройки камеры</a> и поток в терминале. Просмотр окна OpenCV на дроне без рабочего стола не нужен.</p>
 
-    def on_image(self, msg: Image) -&gt; None:
-        frame = self.bridge.imgmsg_to_cv2(msg, desired_encoding=&quot;bgr8&quot;)
-        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-        mask = cv2.inRange(hsv, (45, 80, 80), (85, 255, 255))
-        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>ros2 topic hz /main_camera/image_raw_throttled</code></pre></div>
 
-        if contours:
-            c = max(contours, key=cv2.contourArea)
-            if cv2.contourArea(c) &gt; 150:
-                x, y, w, h = cv2.boundingRect(c)
-                cv2.rectangle(frame, (x, y), (x + w, y + h), (0, 255, 0), 2)
+<h2 id="color">Найти зелёный цвет</h2>
 
-        out = self.bridge.cv2_to_imgmsg(frame, encoding=&quot;bgr8&quot;)
-        out.header = msg.header
-        self.debug_pub.publish(out)
+<p>Для обработки движения берите <code>/main_camera/image_raw</code> с кадром 320×240. OpenCV читает каналы в порядке синий, зелёный, красный (BGR). В пространстве HSV проще выбрать диапазон оттенков. Маска выделяет подходящие пиксели белым. Границы подберите при своём освещении.</p>
 
-
-def main() -&gt; None:
-    rclpy.init()
-    node = ColorDebugNode()
-    try:
-        rclpy.spin(node)
-    except (KeyboardInterrupt, ExternalShutdownException):
-        pass
-    finally:
-        node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
-
-
-if __name__ == &quot;__main__&quot;:
-    main()</code></pre></div>
-<p>Открыть отладочный поток в браузере: <code>http://192.168.11.1/stream/stream?topic=/cv/debug&amp;type=mjpeg&amp;qos_profile=sensor_data</code>.</p>
-
-<h2>3. Получение одного кадра (сохранение фото)</h2>
-<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div><pre><code>#!/usr/bin/env python3
-import time
-
-import cv2
-import rclpy
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import cv2
 from cv_bridge import CvBridge
-from rclpy.executors import ExternalShutdownException
-from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+import rospy
 from sensor_msgs.msg import Image
 
+rospy.init_node('green')  # Запускаем узел через слой совместимости
+try:
+    msg = rospy.wait_for_message('/main_camera/image_raw', Image, timeout=3)
+    frame = CvBridge().imgmsg_to_cv2(msg, 'bgr8')   # Основной поток
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)    # Оттенок, насыщенность, яркость
+    mask = cv2.inRange(hsv, (35, 70, 50), (85, 255, 255))  # Диапазон зелёного
+    print('Зелёных пикселей:', cv2.countNonZero(mask))
+    cv2.imwrite('mask.png', mask)                   # Сохраняем маску
+finally:
+    rospy.signal_shutdown('Готово')  # Закрываем узел</code></pre></div>
 
-def main() -&gt; None:
-    rclpy.init()
-    node = Node(&quot;single_frame_grabber&quot;)
-    bridge = CvBridge()
-    frame = None
+<h2 id="qr">Прочитать QR-код</h2>
 
-    def on_image(msg: Image) -&gt; None:
-        nonlocal frame
-        frame = bridge.imgmsg_to_cv2(msg, desired_encoding=&quot;bgr8&quot;)
+<p>Для мелких деталей возьмите кадр 960×720 из HD. Детектор OpenCV вернёт строку, если смог прочитать код. Распечатанный текст считайте данными и не запускайте как команду.</p>
 
-    try:
-        node.create_subscription(
-            Image, &quot;/main_camera/image_raw_throttled&quot;, on_image, qos_profile_sensor_data
-        )
-        deadline = time.monotonic() + 5.0
-        while rclpy.ok() and frame is None:
-            remaining = deadline - time.monotonic()
-            if remaining &lt;= 0.0:
-                print(&quot;Камера не прислала кадр за 5 секунд&quot;)
-                return
-            rclpy.spin_once(node, timeout_sec=min(0.05, remaining))
-
-        if frame is not None:
-            if not cv2.imwrite(&quot;snapshot.jpg&quot;, frame):
-                raise OSError(&quot;Не удалось сохранить snapshot.jpg&quot;)
-            print(&quot;Сохранено snapshot.jpg:&quot;, frame.shape)
-    except (KeyboardInterrupt, ExternalShutdownException):
-        pass
-    finally:
-        node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
-
-
-if __name__ == &quot;__main__&quot;:
-    main()</code></pre></div>
-
-<h2>4. Распознавание QR-кодов (встроенный OpenCV <code>QRCodeDetector</code>)</h2>
-<p>Пример на Raspberry Pi читает сырые кадры с <code>/main_camera/image_raw_throttled</code> и передаёт их в OpenCV. На ПК используйте JPEG-поток из раздела 6.</p>
-<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div><pre><code>#!/usr/bin/env python3
-import cv2
-import rclpy
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import cv2
 from cv_bridge import CvBridge
-from rclpy.executors import ExternalShutdownException
-from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+import rospy
 from sensor_msgs.msg import Image
 
+rospy.init_node('qr')  # Запускаем узел через слой совместимости
+try:
+    msg = rospy.wait_for_message('/main_camera/image_raw_throttled', Image, timeout=5)
+    frame = CvBridge().imgmsg_to_cv2(msg, 'bgr8')  # Крупный кадр
+    text, corners, _ = cv2.QRCodeDetector().detectAndDecode(frame)
+    print(text or 'QR-код не прочитан')           # Печатаем только результат
+finally:
+    rospy.signal_shutdown('Готово')  # Закрываем узел</code></pre></div>
 
-class QrReaderNode(Node):
-    def __init__(self) -&gt; None:
-        super().__init__(&quot;qr_reader&quot;)
-        self.bridge = CvBridge()
-        self.detector = cv2.QRCodeDetector()
-        self.create_subscription(Image, &quot;/main_camera/image_raw_throttled&quot;, self.on_image, qos_profile_sensor_data)
+<h2 id="stream">Посмотреть видео на ноутбуке</h2>
 
-    def on_image(self, msg: Image) -&gt; None:
-        img = self.bridge.imgmsg_to_cv2(msg, desired_encoding=&quot;bgr8&quot;)
-        ok, decoded_list, points, _ = self.detector.detectAndDecodeMulti(img)
-        if not ok or points is None:
-            return
-        for text, quad in zip(decoded_list, points):
-            if not text:
-                continue
-            cx = float(quad[:, 0].mean())
-            cy = float(quad[:, 1].mean())
-            self.get_logger().info(f&quot;QR: &#x27;{text}&#x27; центр=({cx:.0f}, {cy:.0f})&quot;)
+<p>Подключите компьютер к Wi-Fi дрона. В панели «Изображения» выберите main, HD, aruco detect debug или optical flow. Кнопка под картинкой откроет сам поток. Для потока HD браузер использует сжатые кадры. При работе через роутер замените адрес на IP дрона.</p>
 
+<div class="code-block"><div class="code-head"><span>text</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>http://192.168.11.1/stream/stream?topic=/main_camera/image_raw_throttled&amp;type=ros_compressed&amp;qos_profile=sensor_data</code></pre></div>
 
-def main() -&gt; None:
-    rclpy.init()
-    node = QrReaderNode()
-    try:
-        rclpy.spin(node)
-    except (KeyboardInterrupt, ExternalShutdownException):
-        pass
-    finally:
-        node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
-
-
-if __name__ == &quot;__main__&quot;:
-    main()</code></pre></div>
-
-<h2>5. Запись видео в файл (<code>cv2.VideoWriter</code>)</h2>
-<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div><pre><code>#!/usr/bin/env python3
-import cv2
-import rclpy
-from cv_bridge import CvBridge
-from rclpy.executors import ExternalShutdownException
-from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
-from sensor_msgs.msg import Image
-
-
-class VideoRecorderNode(Node):
-    def __init__(self, topic: str = &quot;/main_camera/image_raw&quot;, out_file: str = &quot;flight.avi&quot;, fps: float = 30.0) -&gt; None:
-        super().__init__(&quot;video_recorder&quot;)
-        self.bridge = CvBridge()
-        self.out_file = out_file
-        self.fps = fps
-        self.writer = None
-        self.create_subscription(Image, topic, self.on_image, qos_profile_sensor_data)
-        self.get_logger().info(f&quot;Запись {topic} -&gt; {out_file} (Ctrl+C для остановки)&quot;)
-
-    def on_image(self, msg: Image) -&gt; None:
-        frame = self.bridge.imgmsg_to_cv2(msg, desired_encoding=&quot;bgr8&quot;)
-        if self.writer is None:
-            h, w = frame.shape[:2]
-            fourcc = cv2.VideoWriter_fourcc(*&quot;MJPG&quot;)
-            self.writer = cv2.VideoWriter(self.out_file, fourcc, self.fps, (w, h))
-            if not self.writer.isOpened():
-                raise OSError(f&quot;Не удалось открыть {self.out_file} для записи&quot;)
-        self.writer.write(frame)
-
-    def close(self) -&gt; None:
-        if self.writer is not None:
-            self.writer.release()
-            self.writer = None
-
-
-def main() -&gt; None:
-    rclpy.init()
-    node = VideoRecorderNode()
-    try:
-        rclpy.spin(node)
-    except (KeyboardInterrupt, ExternalShutdownException):
-        pass
-    finally:
-        node.close()
-        node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
-
-
-if __name__ == &quot;__main__&quot;:
-    main()</code></pre></div>
-
-<h2>6. Приём HD-потока <code>960×720</code> на ПК (для YOLO и нейросетей)</h2>
-<p>Веб-сервер передаёт JPEG из <code>/main_camera/image_raw_throttled/compressed</code> как поток кадров по HTTP. Подключитесь к сети дрона, укажите его IP и откройте ссылку в OpenCV. Для этого на ПК достаточно OpenCV.</p>
-<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div><pre><code>import cv2
-
-DRONE_IP = &quot;192.168.11.1&quot;
-URL = (
-    f&quot;http://{DRONE_IP}/stream/stream?&quot;
-    &quot;topic=/main_camera/image_raw_throttled&amp;type=ros_compressed&amp;qos_profile=sensor_data&quot;
-)
-
-
-def main() -&gt; None:
-    capture = cv2.VideoCapture(URL)
-    try:
-        if not capture.isOpened():
-            raise OSError(&quot;Не удалось открыть поток камеры&quot;)
-        while True:
-            ok, frame = capture.read()
-            if not ok:
-                break
-            cv2.imshow(&quot;Clover HD 960x720&quot;, frame)
-            if cv2.waitKey(1) == 27:
-                break
-    except KeyboardInterrupt:
-        pass
-    finally:
-        capture.release()
-        cv2.destroyAllWindows()
-
-
-if __name__ == &quot;__main__&quot;:
-    main()</code></pre></div>
+<p>Запись короткого видео, публикация своего отладочного изображения и параллельное чтение датчиков разобраны в <a href="snippets.html#advanced">продвинутых примерах</a>.</p>
 
         <nav class="docs-pager" aria-label="Навигация по страницам">
           <a class="pager-link prev" href="snippets.html"><small>← Назад</small><strong>Примеры кода и сниппеты</strong></a>

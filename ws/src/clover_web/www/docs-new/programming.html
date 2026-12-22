@@ -45,61 +45,122 @@
 
       <main class="docs-content">
         <h1>Программирование на ROS 2</h1>
-        <p class="docs-lead">Как написать первый автономный сценарий на Python 3.12 и выбрать интерфейс ROS 2.</p>
-        
-<p><strong>Простыми словами.</strong> Вы задаёте цель, а <code>CloverClient</code> передаёт её службе <code>simple_offboard</code>. При первом вызове с <code>auto_arm=True</code> CloverOS запрашивает режим OFFBOARD и вооружение. Пилот может забрать управление, переключив режим на пульте.</p>
-<h2>1. Выберите способ программирования</h2>
-<ul>
-  <li><strong><code>CloverClient</code></strong> — самый простой способ начать. <code>navigate_wait</code> ждёт прибытия к цели, <code>land_wait</code> ждёт посадки и разоружения, <code>get_telemetry</code> читает состояние, <code>set_effect</code> управляет лентой.</li>
-  <li><strong><code>rclpy</code></strong> — нативный интерфейс ROS 2 для собственных подписок, таймеров и сервисов. Используйте его, когда сценарию нужно, например, постоянно читать камеру.</li>
-  <li><strong><code>rospy</code></strong> — слой совместимости для поддерживаемых скриптов Clover v0.25 с <code>clover.srv</code> и знакомыми импортами ROS 1. Запускайте их через <code>python3</code> в окружении CloverOS.</li>
-</ul>
+<p class="docs-lead">Для первой программы хватит Python и CloverClient. Сначала прочитаем состояние дрона, затем разберём взлёт и посадку.</p>
 
-<h2 id="first-flight">2. Первый сценарий взлёта и посадки</h2>
-<ol>
-  <li>Выполните <a href="config.html#selfcheck">проверку датчиков</a> и убедитесь, что дрон устойчиво висит в <a href="aruco.html#first-hover">Position</a> при ручном управлении. Проверьте автоматическое разоружение PX4 после посадки.</li>
-  <li>Освободите пространство над дроном и вокруг него. Держите пульт под рукой, чтобы при необходимости переключить режим.</li>
-  <li>Сохраните код как <code>flight.py</code> и запустите <code>python3 flight.py</code> по SSH или в веб-терминале. Дрон поднимется примерно на метр от точки старта и сядет.</li>
-</ol>
-<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div><pre><code>#!/usr/bin/env python3
-import rclpy
-from rclpy.executors import ExternalShutdownException
+<h2 id="client">Как работает CloverClient</h2>
+
+<p>В ROS 2 программы называются узлами. Узел может принять запрос и вернуть ответ через сервис. Например, <code>clover.get_telemetry()</code> вызывает сервис <code>/get_telemetry</code>. Клиент создаёт запрос, заполняет поля и ждёт ответ. При повторном вызове он использует уже созданный клиент сервиса.</p>
+
+<p>Откройте «Терминал» в панели или войдите по SSH. Сохраните код в <code>check.py</code> на Raspberry Pi. Этот пример только читает данные, моторы останутся выключенными.</p>
+
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import rclpy
 from clover_peripherals.clover_client import CloverClient
 
+rclpy.init()              # Подключаемся к ROS 2
+clover = CloverClient()   # Создаём клиент
+try:
+    t = clover.get_telemetry()          # Запрашиваем один снимок состояния
+    print(t.connected, t.armed, t.mode)  # Связь с PX4, моторы и режим
+    print('Высота в map:', t.z, 'м')     # Координата относительно начала map
+finally:
+    clover.destroy_node()  # Освобождаем узел
+    rclpy.try_shutdown()   # Завершаем работу с ROS 2</code></pre></div>
 
-def main() -&gt; None:
-    rclpy.init()
-    clover = CloverClient(&quot;first_flight&quot;)
-    try:
-        clover.navigate_wait(z=1.0, frame_id=&quot;body&quot;, auto_arm=True)
-        clover.land_wait()
-    except (KeyboardInterrupt, ExternalShutdownException):
-        pass
-    finally:
-        clover.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>python3 check.py</code></pre></div>
 
+<p>При исправной связи на земле ожидайте <code>True False</code> и название режима. Если поле <code>z</code> равно <code>nan</code>, проверьте <a href="simple_offboard.html#telemetry">локальную позицию</a>. Перед полётом запустите <a href="config.html#selfcheck">selfcheck</a>.</p>
 
-if __name__ == &quot;__main__&quot;:
-    main()</code></pre></div>
-<div class="callout tip">
-  <strong>Что означает команда взлёта</strong>
-  <code>z=1.0</code> и <code>frame_id="body"</code> задают цель на метр выше текущего положения. <code>navigate_wait</code> дожидается прибытия и только затем запускается посадка.
-</div>
+<p><code>rclpy.init()</code> подготавливает ROS 2. Вызов <code>CloverClient()</code> создаёт узел с именем <code>clover_client</code>. В <code>try</code> пишут действия, а в <code>finally</code> закрывают узел даже при ошибке. <code>try_shutdown()</code> завершает работу ROS 2, если она ещё активна.</p>
 
-<h2>3. Четыре главных правила ROS 2</h2>
+<div class="callout tip"><strong>Почему в примерах встречаются 1 и 1.0</strong>
+<code>CloverClient</code> сам переводит целые числа (<code>int</code>) в <code>float</code> для координат, скоростей и углов. Можно писать <code>z=1</code>. В полях типа <code>float</code> исходных сообщений ROS 2 через <code>rclpy</code> пишите <code>1.0</code>, например <code>request.z = 1.0</code>.</div>
+
+<h2 id="first-flight">Первый полёт за восемь строк</h2>
+
+<p>В режиме <code>OFFBOARD</code> полётный контроллер PX4 получает команды от Raspberry Pi. <code>auto_arm=True</code> запрашивает переход в этот режим и включение моторов. <code>navigate_wait</code> ждёт прилёта, а <code>land_wait</code> ждёт отключения моторов после посадки.</p>
+
+<div class="callout warn"><strong>Этот код запускает моторы</strong>
+Проверьте датчики со снятыми винтами. Для полёта выберите свободную площадку, проверьте ручное зависание в <code>POSCTL</code> и держите пульт под рукой. При отклонении от маршрута переключите режим на пульте и посадите дрон.</div>
+
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import rclpy
+from clover_peripherals.clover_client import CloverClient
+rclpy.init()              # Подключаемся к ROS 2
+clover = CloverClient()   # Создаём клиент
+clover.navigate_wait(z=1, frame_id='body', auto_arm=True)  # Взлетаем на 1 м
+clover.land_wait()       # Садимся и ждём выключения моторов
+clover.destroy_node()    # Освобождаем узел
+rclpy.shutdown()         # Завершаем работу с ROS 2</code></pre></div>
+
+<p>Сохраните пример в <code>flight.py</code>. Когда площадка свободна и пилот готов, выполните <code>python3 flight.py</code>. Дрон поднимется примерно на метр и сразу начнёт посадку.</p>
+
+<div class="callout warn"><strong>Если программа остановилась</strong>
+<code>Ctrl+C</code> прерывает Python. Узел <code>simple_offboard</code> работает отдельно и может продолжать отправлять последнюю цель. Завершение программы и тайм-аут сами по себе не вызывают посадку. Если скрипт прервался в воздухе, возьмите управление с пульта.</div>
+
+<h2 id="body">Откуда считать метр</h2>
+
+<p><code>frame_id</code> выбирает <a href="frames.html">систему координат</a>. В <code>body</code> ноль находится там, где дрон был при подаче команды. Поэтому <code>z=1</code> означает «подняться ещё на метр». В <code>map</code> это высота 1 м от начала локальной системы. Повторный вызов в <code>body</code> снова прибавит метр.</p>
+
+<p>Начните с вертикального взлёта в <code>body</code>. Убедитесь, что появилась устойчивая позиция по меткам. Потом летите к <code>aruco_36</code> или в точку <code>aruco_map</code>. Иначе первая цель может оказаться в стороне от места старта. <a href="aruco.html#flight">Готовый маршрут по двум меткам</a>.</p>
+
+<h2 id="methods">Как выбрать метод</h2>
+
 <div class="table-wrap">
-  <table>
-    <thead><tr><th>Правило</th><th>Почему это важно</th></tr></thead>
-    <tbody>
-      <tr><td><strong>QoS для сенсоров</strong></td><td>Камера, дальномер, <code>/aruco_detect/markers</code> и <code>/mavros/*</code> используют <code>qos_profile_sensor_data</code> (Best Effort). Подписывайтесь на них с тем же профилем.</td></tr>
-      <tr><td><strong>Явные <code>float</code></strong></td><td>В ROS 2 поля <code>float32</code>/<code>float64</code> не принимают <code>int</code> автоматически — пишите <code>1.0</code> или <code>float(val)</code>.</td></tr>
-      <tr><td><strong>Корректный <code>shutdown</code></strong></td><td>Вызывайте <code>rclpy.try_shutdown()</code> при завершении, в том числе после Ctrl+C.</td></tr>
-      <tr><td><strong>Многопоточность</strong></td><td>Для вызовов сервисов из обработчика подписки используйте <code>call_async</code> и обрабатывайте ответ после его прихода.</td></tr>
-    </tbody>
-  </table>
+<table>
+  <thead>
+    <tr><th>Задача</th><th>Методы CloverClient</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Получить состояние</td><td><a href="simple_offboard.html#telemetry">get_telemetry</a></td></tr>
+    <tr><td>Долететь до точки</td><td><a href="simple_offboard.html#navigate">navigate_wait и navigate</a>, <a href="simple_offboard.html#global">navigate_global</a></td></tr>
+    <tr><td>Сесть или прекратить передачу команд</td><td><a href="simple_offboard.html#landing">land_wait, land и release</a></td></tr>
+    <tr><td>Задать координаты или скорость</td><td><a href="simple_offboard.html#position">set_position и set_velocity</a></td></tr>
+    <tr><td>Изменить высоту или курс</td><td><a href="simple_offboard.html#yaw">set_altitude, set_yaw и set_yaw_rate</a></td></tr>
+    <tr><td>Задать наклон или скорость вращения</td><td><a href="simple_offboard.html#thrust">set_attitude и set_rates</a></td></tr>
+    <tr><td>Включить подсветку</td><td><a href="simple_offboard.html#effect">set_effect</a></td></tr>
+  </tbody>
+</table>
 </div>
+
+<p>Команды без <code>_wait</code> возвращают ответ сервиса. Проверьте <code>success</code> и прочитайте <code>message</code> при отказе. Два метода с <code>_wait</code> сами проверяют ответ и состояние PX4. Примеры обработки ошибок есть в <a href="simple_offboard.html#errors">справочнике</a>.</p>
+
+<h2 id="compat">Как перенести скрипт Clover v0.24 или v0.25</h2>
+
+<p>В образе есть пакет <code>clover_compat</code>. Его <code>rospy</code> работает поверх ROS 2. В старой программе можно оставить <code>rospy.init_node</code>, <code>rospy.ServiceProxy</code>, <code>rospy.Subscriber</code>, <code>rospy.wait_for_message</code> и <code>from clover import srv</code>. Собственные циклы ожидания замените функциями из <code>clover.flight</code>.</p>
+
+<p>Сначала проверьте старый способ чтения телеметрии на земле. В одной программе достаточно одного <code>rospy.init_node</code>, вызывать <code>rclpy.init()</code> дополнительно не нужно.</p>
+
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import rospy
+from clover import srv
+
+rospy.init_node('legacy_check')  # Подключаемся через совместимый API
+telemetry = rospy.ServiceProxy('get_telemetry', srv.GetTelemetry)
+try:
+    print(telemetry(frame_id='map').mode)  # Читаем режим PX4
+finally:
+    telemetry.close()  # Освобождаем клиент сервиса
+    rospy.signal_shutdown('Готово')</code></pre></div>
+
+<p>Следующий пример запускает моторы. Используйте его только после проверок из <a href="#first-flight">раздела о первом полёте</a>.</p>
+
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import rospy
+from clover.flight import navigate_wait, land_wait
+
+rospy.init_node('flight')  # Запускаем совместимый узел
+try:
+    navigate_wait(z=1, frame_id='body', auto_arm=True)  # Взлетаем вертикально
+    land_wait()  # Ждём посадки и отключения моторов
+finally:
+    rospy.signal_shutdown('Готово')  # Закрываем узел</code></pre></div>
+
+<div class="callout note"><strong>Особенность старого API</strong>
+У <code>clover.flight.navigate_wait</code> по умолчанию <code>frame_id=''</code>, что означает <code>map</code>. У <code>CloverClient.navigate_wait</code> по умолчанию <code>body</code>. При переносе всегда указывайте систему явно. Остальные параметры ожидания совпадают. <a href="simple_offboard.html#compat">Точные сигнатуры</a>.</div>
+
+<p>Для нового сценария удобно начать с <code>CloverClient</code>. Для одного кадра или замера в этом руководстве встречается и короткая запись через <code>rospy.wait_for_message</code>. Прямые подписки и обработку нескольких потоков разбираем в <a href="snippets.html#advanced">продвинутых примерах</a>.</p>
 
         <nav class="docs-pager" aria-label="Навигация по страницам">
           <a class="pager-link prev" href="frames.html"><small>← Назад</small><strong>Системы координат (TF2)</strong></a>

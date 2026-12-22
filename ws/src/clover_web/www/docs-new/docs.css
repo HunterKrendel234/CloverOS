@@ -146,7 +146,8 @@ a:hover {
   border-radius: var(--radius);
   background: var(--bg);
   color: var(--text);
-  font: 13px inherit;
+  font-family: inherit;
+  font-size: 13px;
   outline: none;
 }
 
@@ -160,7 +161,8 @@ a:hover {
   left: 14px;
   right: 14px;
   top: 50px;
-  max-height: 320px;
+  max-height: min(320px, 55vh);
+  overflow-wrap: anywhere;
   overflow-y: auto;
   background: var(--surface);
   border: 1px solid var(--border-strong);
@@ -320,7 +322,10 @@ a:hover {
   border-radius: 4px;
   background: var(--surface);
   color: var(--text-secondary);
-  font: 500 12px inherit;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
@@ -335,6 +340,16 @@ a:hover {
 }
 
 /* Article */
+.docs-content [id] { scroll-margin-top: 68px; }
+.docs-content :is(p, li, td, .callout, h1, h2, h3) { overflow-wrap: anywhere; }
+.docs-content h3 code { font-size: 1em; }
+.docs-content td:first-child code,
+.docs-content td:nth-child(2):nth-last-child(3) code { white-space: nowrap; }
+.docs-content td:last-child { min-width: 13em; }
+.docs-content details { margin: 14px 0; }
+.docs-content summary { cursor: pointer; color: var(--link); }
+.docs-content details[open] summary { margin-bottom: 10px; }
+
 .docs-content {
   width: 100%;
   max-width: 860px;
@@ -422,7 +437,9 @@ a:hover {
   background: var(--surface-2);
   color: var(--text-secondary);
   padding: 2px 8px;
-  font: 500 11px inherit;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
   cursor: pointer;
 }
 
@@ -437,6 +454,11 @@ a:hover {
   overflow-x: auto;
   font: 13px/1.55 ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
   color: var(--text);
+}
+
+.code-block.signature pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .code-block pre code {
@@ -460,6 +482,7 @@ table {
 }
 
 th, td {
+  min-width: 7em;
   padding: 9px 12px;
   border: 1px solid var(--border);
   text-align: left;
@@ -600,4 +623,12 @@ td {
   .card-grid, .docs-pager {
     grid-template-columns: 1fr;
   }
+}
+
+@media (max-width: 540px) {
+  .docs-breadcrumb { display: none; }
+  .docs-topbar { padding: 0 8px; gap: 6px; }
+  .docs-topbar-right { gap: 4px; }
+  .docs-top-btn { padding: 0 6px; font-size: 11px; }
+  .docs-menu-btn { flex-shrink: 0; }
 }

@@ -45,76 +45,60 @@
 
       <main class="docs-content">
         <h1>Навигация по Optical Flow</h1>
-        <p class="docs-lead">Удержание позиции в POSCTL и автономные полёты в OFFBOARD по текстуре пола с использованием камеры и лазерного дальномера.</p>
-        
-<p><strong>Простыми словами.</strong> Если рисунок пола сдвигается между кадрами, дрон может оценить своё движение. Камера видит сдвиг в кадре 320×240, а <a href="laser.html">VL53L1X</a> измеряет расстояние до пола. PX4 использует эти данные для удержания позиции.</p>
+<p class="docs-lead">Камера смотрит вниз и сравнивает соседние кадры. По сдвигу рисунка пола и расстоянию до него PX4 оценивает движение дрона.</p>
 
-<h2>1. Включение в <code>~/clover.yaml</code></h2>
-<div class="code-block"><div class="code-head"><span>yaml</span><button class="code-copy" type="button">Копировать</button></div><pre><code>features:
-  camera: true
-  aruco: false
-  aruco_detect: false
-  aruco_map: false
-  aruco_vpe: false
-  optical_flow: true
-  rangefinder: true
+<h2>Подготовка площадки</h2>
 
-optical_flow:
+<p>Выберите ровный матовый пол с разными деталями. Блики, однотонная поверхность и повторяющиеся узоры мешают оценить сдвиг. Проверьте <a href="camera_setup.html">резкость изображения</a> и <a href="laser.html">расстояние до пола</a>. Optical Flow помогает удерживать положение, но со временем оценка координат может уплывать.</p>
+
+<p>В штатном <code>~/clover.yaml</code> включены <code>features.camera</code>, <code>features.optical_flow</code> и <code>features.rangefinder</code>. При <code>features.aruco: false</code> детектор остаётся выключенным, хотя <code>aruco_detect: true</code>. Настройки самого узла выглядят так.</p>
+
+<div class="code-block"><div class="code-head"><span>yaml</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>optical_flow:
   enabled: true
   roi: 128
   roi_rad: 0.8
-  calc_flow_gyro: true</code></pre></div>
+  calc_flow_gyro: true
+  disable_on_vpe: true
+  local_frame: map
+  fcu_frame: base_link</code></pre></div>
 
-<p>По умолчанию все четыре переключателя ArUco в <code>~/clover.yaml</code> выключены, чтобы сократить нагрузку на CPU и оставить Optical Flow активным. Если <a href="aruco.html#enable-aruco">включить ArUco и VPE</a>, Optical Flow будет приостанавливаться при свежих сообщениях <code>/mavros/vision_pose/pose</code> и возобновляться, когда они перестанут поступать.</p>
-<p>Топики узла <code>/optical_flow</code>:</p>
-<ul>
-  <li><code>/mavros/px4flow/raw/send</code> — поток <code>mavros_msgs/msg/OpticalFlowRad</code>, отправляемый в PX4;</li>
-  <li><code>/optical_flow/debug</code> — визуализация вектора смещения (доступна на вкладке «Изображения» в веб-панели);</li>
-  <li><code>/optical_flow/angular_velocity</code> и <code>/optical_flow/shift</code> — отладочные векторы скорости и сдвига.</li>
-</ul>
+<p><code>roi_rad</code> задаёт угловой размер центральной области. При нулевом <code>roi_rad</code> используется <code>roi</code> в пикселях. <code>calc_flow_gyro</code> добавляет данные о вращении. При <code>disable_on_vpe: true</code> узел пропускает кадры, если разница меток времени с последним сообщением внешней позиции меньше 0,1 с.</p>
 
-<h2>2. Параметры полётного контроллера PX4</h2>
-<p>В QGroundControl проверьте, что <code>EKF2_OF_CTRL</code> включает слияние оптического потока. На старых прошивках с <code>EKF2_AID_MASK</code> для этого служит флаг <em>use optical flow</em>. Проверьте в PX4, что приходят данные потока и <a href="laser.html">показания дальномера</a>. Фильтр EKF2 использует показания потока, только когда они достаточно качественные.</p>
+<h2 id="check">Проверка движения</h2>
 
-<h2>3. Полёт в <code>POSCTL</code> и <code>OFFBOARD</code></h2>
-<p>Перед автономными полётами обязательно проверьте удержание позиции в ручном режиме <strong>Position (POSCTL)</strong> над поверхностью с чёткой текстурой (не над однотонным блестящим полом). После этого можно запускать автономный полёт на ROS 2:</p>
-<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div><pre><code>#!/usr/bin/env python3
+<p>Со снятыми винтами переместите корпус над полом. В панели «Изображения» выберите optical flow. В терминале проверьте, что поступают данные потока и дальномера. Убедитесь, что PX4 принимает эти измерения и выдаёт локальную позицию. <a href="config.html#estimator">Проверки LPE и EKF2</a> помогут разобрать результат selfcheck.</p>
+
+<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>ros2 topic echo /mavros/px4flow/raw/send --once --qos-reliability best_effort
+ros2 topic echo /rangefinder/range --once --qos-reliability best_effort
+ros2 run clover_peripherals clover-telemetry --frame map</code></pre></div>
+
+<p><code>/optical_flow/shift</code> показывает сдвиг изображения, <code>/optical_flow/angular_velocity</code> содержит угловую скорость. Картинка <code>/optical_flow/debug</code> строится при наличии подписчика. В панели 3D координаты X и Y модели в этом режиме зафиксированы на нуле.</p>
+
+<h2>Зависнуть на три секунды</h2>
+
+<p>Сначала проверьте зависание вручную в режиме Position. В программе <code>time.sleep(3)</code> даёт три секунды после прибытия. Узел продолжает отправлять цель PX4, пока программа ждёт.</p>
+
+<div class="callout warn"><strong>Перед взлётом</strong>
+Проверьте датчики со снятыми винтами. Для полёта выберите свободную площадку, проверьте ручное зависание в <code>POSCTL</code> и держите пульт под рукой. При отклонении от маршрута переключите режим на пульте и посадите дрон. <code>Ctrl+C</code> прерывает Python. Узел <code>simple_offboard</code> работает отдельно и может продолжать отправлять последнюю цель. Завершение программы и тайм-аут сами по себе не вызывают посадку. Если скрипт прервался в воздухе, возьмите управление с пульта.</div>
+
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import time
 import rclpy
-from rclpy.executors import ExternalShutdownException
 from clover_peripherals.clover_client import CloverClient
 
+rclpy.init()              # Подключаемся к ROS 2
+clover = CloverClient()   # Создаём клиент
+try:
+    clover.navigate_wait(z=1, frame_id='body', auto_arm=True)  # Взлетаем на 1 м
+    time.sleep(3)       # Удерживаем точку три секунды
+    clover.land_wait()  # Садимся и ждём отключения моторов
+finally:
+    clover.destroy_node()  # Освобождаем узел
+    rclpy.try_shutdown()   # Завершаем работу с ROS 2</code></pre></div>
 
-def main() -&gt; None:
-    rclpy.init()
-    clover = CloverClient(&quot;flow_flight&quot;)
-    try:
-        # Взлёт на 1.5 м и удержание позиции
-        clover.navigate_wait(z=1.5, frame_id=&quot;body&quot;, auto_arm=True)
-        # Полёт вперёд на 1 м относительно коптера
-        clover.navigate_wait(x=1.0, frame_id=&quot;body&quot;)
-        # Полёт назад на 1 м относительно предыдущей целевой точки
-        clover.navigate_wait(x=-1.0, frame_id=&quot;navigate_target&quot;)
-        clover.land_wait()
-    except (KeyboardInterrupt, ExternalShutdownException):
-        pass
-    finally:
-        clover.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
-
-
-if __name__ == &quot;__main__&quot;:
-    main()</code></pre></div>
-
-<h2>4. Тонкая настройка и диагностика</h2>
-<ul>
-  <li><strong>Дрон дрейфует по горизонтали:</strong> проверьте фокус, освещение, текстуру пола и <code>camera_tf</code>.</li>
-  <li><strong>Дрон плавает по высоте:</strong> проверьте показания <code>/rangefinder/range</code> и источник высоты в PX4.</li>
-  <li><strong>Дрон поворачивает по рысканью:</strong> проверьте показания курса и запустите калибровку гироскопа и горизонта на вкладке «Калибровка». Настройки и калибровку компаса проверьте отдельно в QGroundControl, если PX4 использует компас.</li>
-  <li><strong>Ограничение скорости:</strong> максимальная скорость в Optical Flow ограничивается параметром <code>SENS_FLOW_MAXR</code> (обычно до 50% от его значения).</li>
-  <li><strong>Ошибка EKF2 в QGroundControl:</strong> до взлёта проверьте источник позиции, высоты и сообщения PX4 во вкладке «Логи».</li>
-  <li><strong>Вкл/выкл на лету:</strong> <code>ros2 param set /optical_flow enabled false</code> / <code>true</code>.</li>
-</ul>
+<p>Если нужны повторяемые точки на полу, перейдите к <a href="aruco.html#enable-aruco">карте ArUco</a>.</p>
 
         <nav class="docs-pager" aria-label="Навигация по страницам">
           <a class="pager-link prev" href="aruco.html"><small>← Назад</small><strong>Визуальные маркеры (ArUco)</strong></a>

@@ -45,549 +45,290 @@
 
       <main class="docs-content">
         <h1>Примеры кода и сниппеты</h1>
-        <p class="docs-lead">Примеры полёта, телеметрии и работы с камерой на Python 3.12 и ROS 2 Jazzy.</p>
-        
-<p><strong>Простыми словами.</strong> Начните с <a href="programming.html#first-flight">взлёта и посадки в 10 строк</a>. Когда базовый сценарий работает, берите отсюда небольшие фрагменты для своей программы. Готовые файлы на дроне находятся в <code>~/examples/</code>.</p>
+<p class="docs-lead">Каждый блок Python можно сохранить в отдельный файл и запустить на Raspberry Pi. Готовые примеры образа находятся в ~/examples/.</p>
 
-<h2>1. Полёт в точку с ожиданием, посадка и ожидание прилёта</h2>
-<p>Методы <code>CloverClient.navigate_wait</code> и <code>CloverClient.land_wait</code> принимают <code>timeout_sec</code>. По умолчанию ожидание прибытия ограничено 60 секундами, а ожидание разоружения после посадки — 30 секундами. Если сервис отклоняет команду, метод завершает ожидание с сообщением сервиса.</p>
-<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div><pre><code># После создания CloverClient
-clover.navigate_wait(z=1.0, frame_id=&quot;body&quot;, auto_arm=True, timeout_sec=15)
-clover.land_wait(timeout_sec=30)</code></pre></div>
+<h2 id="read">Узнать режим и заряд</h2>
 
-<p>В скриптах с <code>rospy</code> импортируйте эти функции вместо собственных циклов ожидания.</p>
-<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div><pre><code>import rospy
-from clover.flight import land_wait, navigate_wait
+<p>Начните с программы, которая не включает моторы. Она выводит режим PX4 и напряжение батареи. Уровень заряда в процентах можно посмотреть на вкладке «Обзор».</p>
 
-rospy.init_node(&quot;legacy_flight&quot;)
-navigate_wait(z=1, frame_id=&quot;body&quot;, auto_arm=True, timeout_sec=15)
-land_wait(timeout_sec=30)</code></pre></div>
-
-<h2>2. Расстояние между точками (локальное и GPS)</h2>
-<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div><pre><code>import math
-
-
-def get_distance(x1: float, y1: float, z1: float, x2: float, y2: float, z2: float) -&gt; float:
-    return math.dist((x1, y1, z1), (x2, y2, z2))
-
-
-def get_distance_global(lat1: float, lon1: float, lat2: float, lon2: float) -&gt; float:
-    earth_radius_m = 6_371_000.0
-    phi1, phi2 = math.radians(lat1), math.radians(lat2)
-    delta_phi = phi2 - phi1
-    delta_lon = math.radians(lon2 - lon1)
-    h = math.sin(delta_phi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(delta_lon / 2) ** 2
-    return 2 * earth_radius_m * math.asin(math.sqrt(min(1.0, max(0.0, h))))</code></pre></div>
-
-<h2>3. Определение переворота дрона и угла к горизонту</h2>
-<p>Передайте в функцию углы <code>roll</code> и <code>pitch</code> в радианах из ответа <code>clover.get_telemetry()</code>.</p>
-<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div><pre><code>import math
-
-
-def get_tilt(roll: float, pitch: float) -&gt; tuple[bool, float]:
-    if not (math.isfinite(roll) and math.isfinite(pitch)):
-        raise ValueError(&quot;Ориентация недоступна&quot;)
-    # Угол между осью Z корпуса и вертикалью.
-    vertical_component = math.cos(roll) * math.cos(pitch)
-    tilt = math.acos(max(-1.0, min(1.0, vertical_component)))
-    return tilt &gt; math.pi / 2, tilt</code></pre></div>
-
-<h2>4. Полёт по круговой траектории и цикл с частотой 10 Гц</h2>
-<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div><pre><code>#!/usr/bin/env python3
-import math
-import time
-import rclpy
-from rclpy.executors import ExternalShutdownException
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import rclpy
 from clover_peripherals.clover_client import CloverClient
 
-RADIUS = 0.6  # м
-SPEED = 0.3   # рад/с
-PERIOD = 0.1  # 10 Гц
+rclpy.init()              # Подключаемся к ROS 2
+clover = CloverClient()   # Создаём клиент
+try:
+    t = clover.get_telemetry()        # Получаем состояние
+    print('Режим:', t.mode)            # Например, POSCTL
+    print(f'Батарея: {t.voltage:.2f} В')  # Напряжение всей батареи
+finally:
+    clover.destroy_node()  # Освобождаем узел
+    rclpy.try_shutdown()   # Завершаем работу с ROS 2</code></pre></div>
 
+<p>Если выводится <code>nan</code>, значение пока недоступно. <a href="simple_offboard.html#telemetry">Справочник телеметрии</a> показывает, какие поля проверить. <code>CloverClient</code> сам переводит целые числа (<code>int</code>) в <code>float</code> для координат, скоростей и углов. Можно писать <code>z=1</code>. В полях типа <code>float</code> исходных сообщений ROS 2 через <code>rclpy</code> пишите <code>1.0</code>, например <code>request.z = 1.0</code>.</p>
 
-def main() -&gt; None:
-    rclpy.init()
-    clover = CloverClient(&quot;circle_flight&quot;)
-    try:
-        clover.navigate_wait(z=1.2, frame_id=&quot;body&quot;, auto_arm=True)
-        start = clover.get_telemetry(frame_id=&quot;map&quot;)
-        if not all(math.isfinite(value) for value in (start.x, start.y, start.z)):
-            raise RuntimeError(&quot;Локальная позиция недоступна&quot;)
-        t0 = time.monotonic()
+<h2 id="distance">Посчитать расстояние и наклон</h2>
 
-        while rclpy.ok():
-            loop_start = time.monotonic()
-            elapsed = loop_start - t0
-            angle = min(elapsed * SPEED, math.tau)
-            x = start.x + (math.cos(angle) - 1.0) * RADIUS
-            y = start.y + math.sin(angle) * RADIUS
-            result = clover.set_position(x=x, y=y, z=start.z, frame_id=&quot;map&quot;)
-            if not result.success:
-                raise RuntimeError(result.message)
-            if angle &gt;= math.tau:
-                break
+<p>Длина вектора даёт прямое расстояние до точки. В примере это точка (1, 0, 1) в локальной системе <code>map</code>. Углы из телеметрии переводим из радиан в градусы.</p>
 
-            sleep_sec = PERIOD - (time.monotonic() - loop_start)
-            if sleep_sec &gt; 0.0:
-                time.sleep(sleep_sec)
-
-        if rclpy.ok():
-            clover.land_wait()
-    except (KeyboardInterrupt, ExternalShutdownException):
-        pass
-    finally:
-        clover.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
-
-
-if __name__ == &quot;__main__&quot;:
-    main()</code></pre></div>
-
-<h2>5. Экстренный дизарм и смена полётного режима</h2>
-<p>Вызывайте нужную функцию отдельно из <code>main()</code>, передавая созданный там узел. Проверяйте <code>success</code> в ответах на дизарм и <code>mode_sent</code> в ответе на смену режима.</p>
-<div class="callout warn">
-  <strong>Осторожно!</strong>
-  При вызове дизарма или Kill Switch в воздухе моторы немедленно остановятся и квадрокоптер упадёт.
-</div>
-<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div><pre><code>import rclpy
-from rclpy.node import Node
-from mavros_msgs.srv import CommandBool, CommandLong, SetMode
-
-
-def call_service(node: Node, srv_type, name: str, request):
-    client = node.create_client(srv_type, name)
-    try:
-        if not client.wait_for_service(timeout_sec=3.0):
-            raise TimeoutError(f&quot;Сервис недоступен: {name}&quot;)
-        future = client.call_async(request)
-        rclpy.spin_until_future_complete(node, future, timeout_sec=5.0)
-        if not future.done():
-            raise TimeoutError(f&quot;Нет ответа от {name}&quot;)
-        return future.result()
-    finally:
-        node.destroy_client(client)
-
-
-def disarm(node: Node):
-    request = CommandBool.Request(value=False)
-    return call_service(node, CommandBool, &quot;/mavros/cmd/arming&quot;, request)
-
-
-def force_disarm(node: Node):
-    request = CommandLong.Request(command=400, param1=0.0, param2=21196.0)
-    return call_service(node, CommandLong, &quot;/mavros/cmd/command&quot;, request)
-
-
-def set_mode(node: Node, mode: str):
-    request = SetMode.Request(custom_mode=mode)
-    return call_service(node, SetMode, &quot;/mavros/set_mode&quot;, request)</code></pre></div>
-
-<h2>6. Подписка на топики MAVROS 2 и реакция на тумблер пульта</h2>
-<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div><pre><code>#!/usr/bin/env python3
-import math
-
-import rclpy
-from rclpy.executors import ExternalShutdownException
-from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
-from geometry_msgs.msg import PoseStamped, TwistStamped
-from mavros_msgs.msg import RCIn
-from sensor_msgs.msg import BatteryState
-
-
-class TelemetryListener(Node):
-    def __init__(self) -&gt; None:
-        super().__init__(&quot;telemetry_listener&quot;)
-        self.create_subscription(PoseStamped, &quot;/mavros/local_position/pose&quot;, self.on_pose, qos_profile_sensor_data)
-        self.create_subscription(TwistStamped, &quot;/mavros/local_position/velocity_local&quot;, self.on_vel, qos_profile_sensor_data)
-        self.create_subscription(BatteryState, &quot;/mavros/battery&quot;, self.on_battery, qos_profile_sensor_data)
-        self.create_subscription(RCIn, &quot;/mavros/rc/in&quot;, self.on_rc, qos_profile_sensor_data)
-
-    def on_pose(self, msg: PoseStamped) -&gt; None:
-        p = msg.pose.position
-        self.get_logger().info(f&quot;Позиция: ({p.x:.2f}, {p.y:.2f}, {p.z:.2f}) м&quot;, throttle_duration_sec=2.0)
-
-    def on_vel(self, msg: TwistStamped) -&gt; None:
-        v = msg.twist.linear
-        speed = math.hypot(v.x, v.y)
-        self.get_logger().info(f&quot;Скорость по горизонтали: {speed:.2f} м/с&quot;, throttle_duration_sec=2.0)
-
-    def on_battery(self, msg: BatteryState) -&gt; None:
-        charge = f&quot;{msg.percentage:.0%}&quot; if 0.0 &lt;= msg.percentage &lt;= 1.0 else &quot;—&quot;
-        self.get_logger().info(f&quot;Батарея: {msg.voltage:.2f} В ({charge})&quot;, throttle_duration_sec=2.0)
-
-    def on_rc(self, msg: RCIn) -&gt; None:
-        if len(msg.channels) &lt;= 5:
-            return
-        ch6 = msg.channels[5]
-        if ch6 &lt; 1100:
-            self.get_logger().info(&quot;Тумблер CH6: положение 1&quot;, throttle_duration_sec=1.0)
-        elif ch6 &gt; 1900:
-            self.get_logger().info(&quot;Тумблер CH6: положение 3&quot;, throttle_duration_sec=1.0)
-        else:
-            self.get_logger().info(&quot;Тумблер CH6: положение 2&quot;, throttle_duration_sec=1.0)
-
-
-def main() -&gt; None:
-    rclpy.init()
-    node = TelemetryListener()
-    try:
-        rclpy.spin(node)
-    except (KeyboardInterrupt, ExternalShutdownException):
-        pass
-    finally:
-        node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
-
-
-if __name__ == &quot;__main__&quot;:
-    main()</code></pre></div>
-
-<h2>7. Флип (переворот в воздухе)</h2>
-<p>Требуется прошивка PX4 для Clover и достаточный запас высоты (не менее 2 м) в безопасном помещении:</p>
-<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div><pre><code>#!/usr/bin/env python3
-import math
-import time
-import rclpy
-from rclpy.executors import ExternalShutdownException
-from clover_peripherals.clover_client import CloverClient
-
-PI_2 = math.pi / 2.0
-
-
-def flip(clover: CloverClient) -&gt; None:
-    start = clover.get_telemetry(frame_id=&quot;map&quot;)
-    if not all(math.isfinite(value) for value in (start.x, start.y, start.z, start.yaw)):
-        raise RuntimeError(&quot;Локальная позиция или курс недоступны&quot;)
-    result = clover.set_rates(thrust=1.0)
-    if not result.success:
-        raise RuntimeError(result.message)
-    try:
-        time.sleep(0.2)
-        result = clover.set_rates(pitch_rate=30.0, thrust=0.2)
-        if not result.success:
-            raise RuntimeError(result.message)
-        deadline = time.monotonic() + 1.0
-        while rclpy.ok():
-            telem = clover.get_telemetry(timeout_sec=0.2)
-            if abs(telem.roll) &gt; PI_2 or abs(telem.pitch) &gt; PI_2:
-                break
-            if time.monotonic() &gt;= deadline:
-                raise TimeoutError(&quot;Переворот не подтверждён телеметрией&quot;)
-            time.sleep(0.01)
-    finally:
-        if rclpy.ok():
-            result = clover.set_position(x=start.x, y=start.y, z=start.z, yaw=start.yaw, frame_id=&quot;map&quot;)
-            if not result.success:
-                raise RuntimeError(result.message)
-
-
-def main() -&gt; None:
-    rclpy.init()
-    clover = CloverClient(&quot;flip_demo&quot;)
-    try:
-        clover.navigate_wait(z=2.0, speed=1.0, frame_id=&quot;body&quot;, auto_arm=True)
-        time.sleep(3.0)
-        try:
-            flip(clover)
-            time.sleep(3.0)
-        finally:
-            if rclpy.ok():
-                clover.land_wait()
-    except (KeyboardInterrupt, ExternalShutdownException):
-        pass
-    finally:
-        clover.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
-
-
-if __name__ == &quot;__main__&quot;:
-    main()</code></pre></div>
-
-<h2>8. Калибровка гироскопа и горизонта перед взлётом</h2>
-<p>Оставьте разоружённый дрон неподвижным на ровной поверхности. Запустите калибровку во вкладке «Калибровка» или вызовите сервис <code>/autocalib/trigger</code>. Он использует <a href="config.html#autocalib">штатную проверку дальномера</a>. Ответ <code>success: true</code> подтверждает запуск, результат появится в панели и в <code>/autocalib/status</code>.</p>
-<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div><pre><code>ros2 service call /autocalib/trigger std_srvs/srv/Trigger &quot;{}&quot;
-ros2 topic echo /autocalib/status</code></pre></div>
-
-<h2>9. Динамическое вкл/выкл <code>aruco_detect</code> и <code>optical_flow</code></h2>
-<p>В ROS 2 вместо <code>dynamic_reconfigure</code> используется стандартный сервис <code>SetParameters</code> (поддерживается запущенными узлами <code>/aruco_detect</code> и <code>/optical_flow</code>). Передайте в функцию узел, созданный в <code>main()</code>. Для работы с детектором сначала <a href="aruco.html#enable-aruco">включите ArUco</a>.</p>
-<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div><pre><code>import rclpy
-from rclpy.node import Node
-from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
-from rcl_interfaces.srv import SetParameters
-
-
-def set_node_enabled(node: Node, node_name: str, enabled: bool) -&gt; None:
-    service = f&quot;/{node_name.lstrip(&#x27;/&#x27;)}/set_parameters&quot;
-    client = node.create_client(SetParameters, service)
-    try:
-        if not client.wait_for_service(timeout_sec=3.0):
-            raise TimeoutError(f&quot;Сервис недоступен: {service}&quot;)
-        parameter = Parameter(
-            name=&quot;enabled&quot;,
-            value=ParameterValue(type=ParameterType.PARAMETER_BOOL, bool_value=enabled),
-        )
-        future = client.call_async(SetParameters.Request(parameters=[parameter]))
-        rclpy.spin_until_future_complete(node, future, timeout_sec=3.0)
-        if not future.done():
-            raise TimeoutError(f&quot;Нет ответа от {service}&quot;)
-        result = future.result().results[0]
-        if not result.successful:
-            raise RuntimeError(result.reason)
-    finally:
-        node.destroy_client(client)</code></pre></div>
-
-<h2>10. Чтение и изменение параметров PX4 и ожидание GPS</h2>
-<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div><pre><code>import math
-import time
-
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import math
 import rclpy
 from clover_peripherals.clover_client import CloverClient
-from rclpy.executors import ExternalShutdownException
-from mavros_msgs.srv import ParamSetV2
-from rcl_interfaces.msg import ParameterType, ParameterValue
-from rcl_interfaces.srv import GetParameters
 
+rclpy.init()              # Подключаемся к ROS 2
+clover = CloverClient()   # Создаём клиент
+try:
+    t = clover.get_telemetry()  # Координаты и ориентация в map
+    if t.connected and all(math.isfinite(v) for v in (t.x, t.y, t.z)):
+        print('До точки, м:', math.dist((t.x, t.y, t.z), (1, 0, 1)))
+    if math.isfinite(t.roll) and math.isfinite(t.pitch):
+        print('Крен, °:', math.degrees(t.roll))
+        print('Тангаж, °:', math.degrees(t.pitch))
+finally:
+    clover.destroy_node()  # Освобождаем узел
+    rclpy.try_shutdown()   # Завершаем работу с ROS 2</code></pre></div>
 
-def call_service(node, srv_type, name, request):
-    client = node.create_client(srv_type, name)
+<h2 id="takeoff">Взлететь и сесть</h2>
+
+<p><code>navigate_wait</code> ждёт прилёта, <code>land_wait</code> дожидается выключения моторов. Оба метода проверяют результат сами. <a href="programming.html#first-flight">Первый полёт по шагам</a>.</p>
+
+<div class="callout warn"><strong>Полётные примеры запускают моторы</strong>
+Проверьте датчики со снятыми винтами. Для полёта выберите свободную площадку, проверьте ручное зависание в <code>POSCTL</code> и держите пульт под рукой. При отклонении от маршрута переключите режим на пульте и посадите дрон.</div>
+
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import rclpy
+from clover_peripherals.clover_client import CloverClient
+rclpy.init()              # Подключаемся к ROS 2
+clover = CloverClient()   # Создаём клиент
+clover.navigate_wait(z=1, frame_id='body', auto_arm=True)  # Взлетаем на 1 м
+clover.land_wait()       # Садимся и ждём выключения моторов
+clover.destroy_node()    # Освобождаем узел
+rclpy.shutdown()         # Завершаем работу с ROS 2</code></pre></div>
+
+<div class="callout warn"><strong>Что произойдёт при Ctrl+C</strong>
+<code>Ctrl+C</code> прерывает Python. Узел <code>simple_offboard</code> работает отдельно и может продолжать отправлять последнюю цель. Завершение программы и тайм-аут сами по себе не вызывают посадку. Если скрипт прервался в воздухе, возьмите управление с пульта.</div>
+
+<h2 id="route">Слетать вперёд и вернуться</h2>
+
+<p>Ось X в <code>body</code> смотрит вперёд. Отрицательное X задаёт движение назад. Если курс изменится, обратный путь уже не совпадёт с прямым. Оставьте запас места. При необходимости точного возврата используйте координаты <a href="aruco.html#flight">карты меток</a>.</p>
+
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import rclpy
+from clover_peripherals.clover_client import CloverClient
+
+rclpy.init()              # Подключаемся к ROS 2
+clover = CloverClient()   # Создаём клиент
+try:
+    clover.navigate_wait(z=1, frame_id='body', auto_arm=True)  # Взлетаем на 1 м
     try:
-        if not client.wait_for_service(timeout_sec=3.0):
-            raise TimeoutError(f&quot;Сервис недоступен: {name}&quot;)
-        future = client.call_async(request)
-        rclpy.spin_until_future_complete(node, future, timeout_sec=5.0)
-        if not future.done():
-            raise TimeoutError(f&quot;Нет ответа от {name}&quot;)
-        return future.result()
+        clover.navigate_wait(x=0.5, frame_id='body')   # Полметра вперёд
+        clover.navigate_wait(x=-0.5, frame_id='body')  # Полметра назад
     finally:
-        node.destroy_client(client)
-
-
-def wait_for_gps(clover: CloverClient, timeout_sec: float = 30.0) -&gt; None:
-    deadline = time.monotonic() + timeout_sec
-    while rclpy.ok() and time.monotonic() &lt; deadline:
-        telem = clover.get_telemetry()
-        if math.isfinite(telem.lat) and math.isfinite(telem.lon):
-            return
-        time.sleep(0.2)
-    if rclpy.ok():
-        raise TimeoutError(&quot;Координаты GPS недоступны&quot;)
-    raise ExternalShutdownException()
-
-
-def read_parameters(clover: CloverClient) -&gt; None:
-    request = GetParameters.Request(names=[&quot;COM_FLTMODE1&quot;, &quot;MPC_Z_P&quot;])
-    result = call_service(clover, GetParameters, &quot;/mavros/param/get_parameters&quot;, request)
-    flight_mode, gain = result.values
-    if flight_mode.type != ParameterType.PARAMETER_INTEGER or gain.type != ParameterType.PARAMETER_DOUBLE:
-        raise RuntimeError(&quot;Параметры отсутствуют или имеют другой тип&quot;)
-    print(&quot;COM_FLTMODE1 =&quot;, flight_mode.integer_value, &quot;MPC_Z_P =&quot;, gain.double_value)
-
-
-def set_parameter(clover: CloverClient, name: str, value: ParameterValue) -&gt; None:
-    request = ParamSetV2.Request(param_id=name, value=value, force_set=False)
-    result = call_service(clover, ParamSetV2, &quot;/mavros/param/set&quot;, request)
-    if not result.success:
-        raise RuntimeError(f&quot;PX4 отклонил изменение {name}&quot;)
-
-
-def main() -&gt; None:
-    rclpy.init()
-    clover = CloverClient(&quot;px4_parameters&quot;)
-    try:
-        wait_for_gps(clover)
-        read_parameters(clover)
-        # Пример записи проверенного значения в разоружённый PX4:
-        # gain = ParameterValue(type=ParameterType.PARAMETER_DOUBLE, double_value=1.5)
-        # set_parameter(clover, &quot;MPC_Z_P&quot;, gain)
-    except (KeyboardInterrupt, ExternalShutdownException):
-        pass
-    finally:
-        clover.destroy_node()
         if rclpy.ok():
-            rclpy.shutdown()
+            clover.land_wait()  # Пробуем сесть и при ошибке маршрута
+finally:
+    clover.destroy_node()  # Освобождаем узел
+    rclpy.try_shutdown()   # Завершаем работу с ROS 2</code></pre></div>
 
+<p>У <code>navigate_wait</code> по умолчанию допуск 0,2 м и ожидание 60 с. <code>land_wait</code> ждёт отключения моторов до 30 с. Внутренний <code>finally</code> пробует сесть после взлёта и при ошибке маршрута, если ROS 2 ещё работает. Это не заменяет контроль пилота.</p>
 
-if __name__ == &quot;__main__&quot;:
-    main()</code></pre></div>
+<h2 id="light">Подать световой сигнал</h2>
 
-<h2>11. Отправка и приём сырых MAVLink-сообщений</h2>
-<p>В MAVROS 2 отправка в полётник идёт через <code>/uas1/mavlink_sink</code>, а чтение — из <code>/uas1/mavlink_source</code>. Пример использует <code>pymavlink</code> и функции преобразования из <code>mavros.mavlink</code>.</p>
-<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div><pre><code>#!/usr/bin/env python3
-import rclpy
-from rclpy.executors import ExternalShutdownException
-from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
-from mavros.mavlink import convert_to_bytes, convert_to_rosmsg
-from mavros_msgs.msg import Mavlink
-from pymavlink import mavutil
+<p><code>flash</code> показывает две короткие вспышки и возвращает прежний эффект. Метод отправляет запрос один раз, анимацию выполняет узел ленты.</p>
 
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import rclpy
+from clover_peripherals.clover_client import CloverClient
 
-def main() -&gt; None:
-    rclpy.init()
-    node = Node(&quot;mavlink_io&quot;)
-    try:
-        link = mavutil.mavlink.MAVLink(None, srcSystem=255, srcComponent=190)
-        publisher = node.create_publisher(Mavlink, &quot;/uas1/mavlink_sink&quot;, qos_profile_sensor_data)
+rclpy.init()              # Подключаемся к ROS 2
+clover = CloverClient()   # Создаём клиент
+try:
+    r = clover.set_effect('flash', b=255)  # Две синие вспышки
+    print(r.success, r.message)             # Проверяем ответ
+finally:
+    clover.destroy_node()  # Освобождаем узел
+    rclpy.try_shutdown()   # Завершаем работу с ROS 2</code></pre></div>
 
-        def send_heartbeat() -&gt; None:
-            if publisher.get_subscription_count() == 0:
-                return
-            heartbeat = link.heartbeat_encode(
-                mavutil.mavlink.MAV_TYPE_GCS, mavutil.mavlink.MAV_AUTOPILOT_INVALID, 0, 0, 0
-            )
-            heartbeat.pack(link)
-            publisher.publish(convert_to_rosmsg(heartbeat))
+<p><a href="leds.html#effects">Все эффекты</a> · <a href="camera.html#photo">Снимок с камеры</a> · <a href="laser.html#read">Расстояние до пола</a> · <a href="aruco.html#markers">Проверка ArUco</a> · <a href="config.html#autocalib">Калибровка перед полётом</a></p>
 
-        def on_mavlink(msg: Mavlink) -&gt; None:
-            if msg.framing_status != Mavlink.FRAMING_OK:
-                return
-            try:
-                decoded = link.decode(convert_to_bytes(msg))
-            except mavutil.mavlink.MAVError as exc:
-                node.get_logger().debug(f&quot;Не удалось декодировать пакет {msg.msgid}: {exc}&quot;)
-                return
-            node.get_logger().info(f&quot;msgid={msg.msgid}: {decoded}&quot;, throttle_duration_sec=1.0)
+<h2 id="advanced">Продвинутые примеры</h2>
 
-        node.create_timer(1.0, send_heartbeat)
-        node.create_subscription(Mavlink, &quot;/uas1/mavlink_source&quot;, on_mavlink, qos_profile_sensor_data)
-        rclpy.spin(node)
-    except (KeyboardInterrupt, ExternalShutdownException):
-        pass
-    finally:
-        node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+<p>Следующие программы показывают прямую работу с ROS 2. Они читают данные или создают свой топик. Прежде чем запускать их, разберите <a href="ros.html">узлы, топики и QoS</a>.</p>
 
+<h3 id="service">Запрос без CloverClient</h3>
 
-if __name__ == &quot;__main__&quot;:
-    main()</code></pre></div>
+<p>В <code>rclpy</code> нужно создать клиент сервиса, заполнить запрос и обработать ответ. Для полей типа <code>float</code> при прямой работе используйте <code>1.0</code>. Здесь в запросе достаточно имени системы координат.</p>
 
-<h2>12. Камера + полёт параллельно (<code>MultiThreadedExecutor</code>) + посадка по Ctrl+C</h2>
-<p>Маршрут использует фрейм <code>aruco_map</code>. <a href="aruco.html#enable-aruco">Включите ArUco</a> и убедитесь, что дрон определяет положение по меткам. При Ctrl+C пример сначала запрашивает посадку, затем останавливает ROS.</p>
-<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div><pre><code>#!/usr/bin/env python3
-import math
-import threading
-import time
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import rclpy
+from clover_msgs.srv import GetTelemetry
 
+rclpy.init()
+node = rclpy.create_node('read_mode')  # Собственный узел
+try:
+    client = node.create_client(GetTelemetry, '/get_telemetry')
+    if not client.wait_for_service(timeout_sec=5):
+        raise TimeoutError('Сервис не найден')
+    request = GetTelemetry.Request(frame_id='map')  # Формируем запрос
+    future = client.call_async(request)              # Отправляем его
+    rclpy.spin_until_future_complete(node, future, timeout_sec=5)
+    if future.done():
+        print(future.result().mode)  # Читаем ответ
+    else:
+        print('Ответ не получен')
+finally:
+    node.destroy_node()
+    rclpy.try_shutdown()</code></pre></div>
+
+<h3 id="video">Свой отладочный топик и запись видео</h3>
+
+<p>Пример обрабатывает основной поток. Очередь из одного кадра помогает избежать задержки. Серое изображение публикуется в <code>/my_camera/debug</code>. Исходные кадры записываются в <code>flight.avi</code> около 10 с. Выберите другое имя, если такой файл уже есть. Частота 30 кадров/с задаёт скорость воспроизведения, которая при пропуске кадров может отличаться от реальной.</p>
+
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import time
 import cv2
 import rclpy
 from cv_bridge import CvBridge
-from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
-from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
-from rclpy.signals import SignalHandlerOptions
+from rclpy.qos import QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Image
-from clover_msgs.srv import GetTelemetry, Navigate
-from std_srvs.srv import Trigger
 
+rclpy.init()
+node = rclpy.create_node('camera_debug')
+qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+pub = node.create_publisher(Image, '/my_camera/debug', qos)
+bridge = CvBridge()
+codec = cv2.VideoWriter_fourcc(*'MJPG')
+video = cv2.VideoWriter('flight.avi', codec, 30, (320, 240))
 
-class VisionMission(Node):
-    def __init__(self) -&gt; None:
-        super().__init__(&quot;vision_mission&quot;)
-        self.bridge = CvBridge()
-        self.found = threading.Event()
-        self.create_subscription(Image, &quot;/main_camera/image_raw&quot;, self.on_image, qos_profile_sensor_data)
-        self.nav_cli = self.create_client(Navigate, &quot;/navigate&quot;)
-        self.telem_cli = self.create_client(GetTelemetry, &quot;/get_telemetry&quot;)
-        self.land_cli = self.create_client(Trigger, &quot;/land&quot;)
+def on_frame(msg):
+    frame = bridge.imgmsg_to_cv2(msg, 'bgr8')  # Получаем кадр
+    if frame.shape[:2] != (240, 320):
+        raise ValueError('Проверьте размер основного потока')
+    video.write(frame)                       # Записываем оригинал
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    out = bridge.cv2_to_imgmsg(gray, encoding='mono8')
+    out.header = msg.header                  # Сохраняем время и систему координат
+    pub.publish(out)                         # Отправляем отладочный кадр
 
-    def on_image(self, msg: Image) -&gt; None:
-        if self.found.is_set():
-            return
-        frame = self.bridge.imgmsg_to_cv2(msg, desired_encoding=&quot;bgr8&quot;)
-        height, width = frame.shape[:2]
-        region = frame[height // 4 : 3 * height // 4, width // 4 : 3 * width // 4]
-        hsv = cv2.cvtColor(region, cv2.COLOR_BGR2HSV)
-        if cv2.countNonZero(cv2.inRange(hsv, (50, 80, 80), (95, 255, 255))) &gt; 40:
-            self.found.set()
+try:
+    if not video.isOpened():
+        raise OSError('Не удалось открыть файл видео')
+    node.create_subscription(Image, '/main_camera/image_raw', on_frame, qos)
+    end = time.monotonic() + 10
+    while rclpy.ok() and time.monotonic() &lt; end:
+        rclpy.spin_once(node, timeout_sec=0.2)  # Обрабатываем новые кадры
+finally:
+    video.release()  # Завершаем запись файла
+    node.destroy_node()
+    rclpy.try_shutdown()</code></pre></div>
 
-    def call(self, client, request, timeout_sec: float = 5.0):
-        if not client.wait_for_service(timeout_sec=timeout_sec):
-            raise TimeoutError(&quot;Сервис недоступен&quot;)
-        future = client.call_async(request)
-        done = threading.Event()
-        future.add_done_callback(lambda _future: done.set())
-        if not done.wait(timeout_sec):
-            if not rclpy.ok():
-                raise ExternalShutdownException()
-            raise TimeoutError(&quot;Сервис не ответил&quot;)
-        return future.result()
+<h3 id="executor">Две подписки с MultiThreadedExecutor</h3>
 
-    def navigate(self, *, z: float, frame_id: str, x: float = 0.0, y: float = 0.0, auto_arm: bool = False) -&gt; None:
-        request = Navigate.Request(
-            x=x, y=y, z=z, yaw=float(&quot;nan&quot;), speed=0.5, frame_id=frame_id, auto_arm=auto_arm
-        )
-        result = self.call(self.nav_cli, request, timeout_sec=10.0)
-        if not result.success:
-            raise RuntimeError(result.message)
+<p>Исполнитель вызывает обработчики при получении сообщений. Два разных узла могут параллельно обрабатывать камеру и дальномер. Здесь выводим последний размер кадра и расстояние через 3 с. Для синхронных вызовов <code>CloverClient</code> оставляйте отдельный узел вне этого исполнителя, клиент сам вызывает <code>spin_once</code>.</p>
 
-    def wait_for_target_or_color(self, timeout_sec: float = 30.0) -&gt; None:
-        deadline = time.monotonic() + timeout_sec
-        while rclpy.ok() and not self.found.is_set():
-            telem = self.call(self.telem_cli, GetTelemetry.Request(frame_id=&quot;navigate_target&quot;))
-            if not telem.armed or telem.mode != &quot;OFFBOARD&quot;:
-                raise RuntimeError(&quot;Полёт в OFFBOARD завершён&quot;)
-            distance = math.hypot(telem.x, telem.y, telem.z)
-            if math.isfinite(distance) and distance &lt; 0.2:
-                return
-            remaining = deadline - time.monotonic()
-            if remaining &lt;= 0.0:
-                raise TimeoutError(&quot;Дрон не достиг цели&quot;)
-            self.found.wait(min(0.15, remaining))
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import time
+import rclpy
+from rclpy.executors import MultiThreadedExecutor
+from rclpy.qos import qos_profile_sensor_data
+from sensor_msgs.msg import Image, Range
 
-    def land(self) -&gt; None:
-        result = self.call(self.land_cli, Trigger.Request())
-        if not result.success:
-            raise RuntimeError(result.message)
+rclpy.init()
+camera = rclpy.create_node('image_size')
+laser = rclpy.create_node('floor_distance')
+data = {}
 
+def image(msg):
+    data['size'] = (msg.width, msg.height)  # Размер кадра
 
-def main() -&gt; None:
-    # Ctrl+C оставляет ROS доступным для последнего вызова /land.
-    rclpy.init(signal_handler_options=SignalHandlerOptions.SIGTERM)
-    node = VisionMission()
-    executor = MultiThreadedExecutor(num_threads=2)
-    executor.add_node(node)
+def distance(msg):
+    data['meters'] = msg.range  # Последнее расстояние
 
-    def spin() -&gt; None:
-        try:
-            executor.spin()
-        except ExternalShutdownException:
-            pass
+pool = MultiThreadedExecutor(num_threads=2)
+try:
+    camera.create_subscription(Image, '/main_camera/image_raw',
+                               image, qos_profile_sensor_data)
+    laser.create_subscription(Range, '/rangefinder/range',
+                              distance, qos_profile_sensor_data)
+    pool.add_node(camera)  # Отдаём исполнителю оба узла
+    pool.add_node(laser)
+    end = time.monotonic() + 3
+    while rclpy.ok() and time.monotonic() &lt; end:
+        pool.spin_once(timeout_sec=0.2)  # Принимаем сообщения
+finally:
+    pool.shutdown()  # Ждём завершения обработчиков
+    camera.destroy_node()
+    laser.destroy_node()
+    rclpy.try_shutdown()
+print(data)  # При отсутствии сообщений словарь останется пустым</code></pre></div>
 
-    worker = threading.Thread(target=spin)
-    worker.start()
-    needs_landing = False
-    try:
-        needs_landing = True
-        node.navigate(z=1.0, frame_id=&quot;body&quot;, auto_arm=True)
-        node.wait_for_target_or_color()
-        for x, y in ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0)):
-            if not rclpy.ok() or node.found.is_set():
-                break
-            node.navigate(x=x, y=y, z=1.2, frame_id=&quot;aruco_map&quot;)
-            node.wait_for_target_or_color()
-    except (KeyboardInterrupt, ExternalShutdownException):
-        pass
-    finally:
-        try:
-            if needs_landing and rclpy.ok():
-                node.land()
-        except (TimeoutError, RuntimeError) as exc:
-            node.get_logger().error(f&quot;Посадку подтвердить не удалось: {exc}&quot;)
-        finally:
-            executor.shutdown()
-            worker.join()
-            node.destroy_node()
-            if rclpy.ok():
-                rclpy.shutdown()
+<h3 id="tf2">Преобразование координат через TF2</h3>
 
+<p>Буфер хранит связи между системами координат. Слушатель заполняет буфер из ROS 2. На примере постоянного крепления камеры проверим сдвиг её оптического центра относительно <code>base_link</code>. <code>Time()</code> запрашивает последнее доступное преобразование.</p>
 
-if __name__ == &quot;__main__&quot;:
-    main()</code></pre></div>
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import time
+import rclpy
+from rclpy.time import Time
+from tf2_ros import Buffer, TransformListener
+
+rclpy.init()
+node = rclpy.create_node('camera_mount')
+buffer = Buffer()
+listener = TransformListener(buffer, node)  # Слушаем изменения TF
+try:
+    end = time.monotonic() + 3
+    while rclpy.ok() and time.monotonic() &lt; end:
+        rclpy.spin_once(node, timeout_sec=0.1)  # Даём слушателю принять данные
+        if buffer.can_transform('base_link', 'main_camera_optical', Time()):
+            tf = buffer.lookup_transform('base_link', 'main_camera_optical', Time())
+            print(tf.transform.translation)  # Сдвиг в метрах
+            break
+    else:
+        print('Проверьте запуск камеры')
+finally:
+    node.destroy_node()
+    rclpy.try_shutdown()</code></pre></div>
+
+<h3 id="mavlink">Чтение MAVLink и каналов пульта</h3>
+
+<p>MAVLink переносит сообщения между PX4 и MAVROS. При стандартном номере системы 1 входящие пакеты можно читать из <code>/uas1/mavlink_source</code>. Для диагностики достаточно вывести номер сообщения, системы и компонента. Топик <code>/uas1/mavlink_sink</code> предназначен для отправки. Для обычного полёта используйте сервисы Clover.</p>
+
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import rospy
+from mavros_msgs.msg import Mavlink
+
+rospy.init_node('mavlink_read')  # Запускаем узел через слой совместимости
+try:
+    msg = rospy.wait_for_message('/uas1/mavlink_source', Mavlink, timeout=3)
+    print(msg.msgid, msg.sysid, msg.compid)  # Идентификаторы пакета
+finally:
+    rospy.signal_shutdown('Готово')  # Закрываем узел</code></pre></div>
+
+<p>Если нужны положения тумблеров, удобнее читать уже разобранные данные <code>RCIn</code>. Сверьте индексы при выключенных моторах. Первому каналу соответствует индекс 0.</p>
+
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import rospy
+from mavros_msgs.msg import RCIn
+
+rospy.init_node('rc_read')  # Запускаем узел через слой совместимости
+try:
+    msg = rospy.wait_for_message('/mavros/rc/in', RCIn, timeout=3)
+    print(list(msg.channels))  # Значения доступных каналов пульта
+finally:
+    rospy.signal_shutdown('Готово')  # Закрываем узел</code></pre></div>
+
+<h3 id="parameters">Временная диагностика узлов и параметров PX4</h3>
+
+<p>На земле при работающем <a href="aruco.html#enable-aruco">детекторе</a> и Optical Flow проверьте параметры. После проверки верните <code>enabled</code> в исходное состояние. Для постоянной настройки используйте <a href="config.html">clover.yaml</a>.</p>
+
+<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>ros2 param get /aruco_detect enabled
+ros2 param get /optical_flow enabled
+ros2 param list /mavros/param</code></pre></div>
+
+<p>При переносе старого кода <code>rospy.ServiceProxy</code> поддерживает чтение через <code>mavros/param/get</code>. Внутри запрос преобразуется в ROS 2 <code>/mavros/param/get_parameters</code>. Доступные имена зависят от прошивки.</p>
 
         <nav class="docs-pager" aria-label="Навигация по страницам">
           <a class="pager-link prev" href="simple_offboard.html"><small>← Назад</small><strong>Автономный полёт (OFFBOARD)</strong></a>

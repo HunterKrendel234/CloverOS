@@ -45,108 +45,71 @@
 
       <main class="docs-content">
         <h1>Лазерный дальномер VL53L1X</h1>
-        <p class="docs-lead">Подключение I2C-дальномера VL53L1X, настройка в ~/clover.yaml и PX4, а также чтение дистанции из ROS 2.</p>
-        
-<p><strong>Простыми словами.</strong> VL53L1X смотрит вниз и измеряет расстояние до пола. Оно видно в панели, помогает удерживать высоту и позволяет <a href="config.html#autocalib">автокалибровке</a> проверить, что дрон стоит на земле. Для <a href="optical_flow.html">Optical Flow</a> расстояние нужно, чтобы связать сдвиг изображения со скоростью движения.</p>
+<p class="docs-lead">Лазерный дальномер VL53L1X измеряет расстояние от датчика до поверхности по направлению луча. При наклоне дрона оно может отличаться от вертикальной высоты.</p>
 
-<h2>1. Подключение и настройка в <code>~/clover.yaml</code></h2>
-<ul>
-  <li>Снимите защитную плёнку с оптики датчика.</li>
-  <li>Подключите контакты <code>3V3</code>, <code>GND</code>, <code>SDA</code> (GPIO2) и <code>SCL</code> (GPIO3) к шине I2C1 Raspberry Pi (адрес по умолчанию <code>0x29</code> = 41).</li>
-  <li>Драйвер <code>vl53l1x_node</code> включён в <code>~/clover.yaml</code> по умолчанию:</li>
-</ul>
-<div class="code-block"><div class="code-head"><span>yaml</span><button class="code-copy" type="button">Копировать</button></div><pre><code>features:
-  rangefinder: true
+<h2 id="read">Прочитать один замер</h2>
 
-rangefinder:
+<p>Положите под датчик матовую поверхность. В «Обзоре» проверьте поле «Дальномер». В Python можно запросить одно сообщение <code>Range</code> через <a href="programming.html#compat">совместимый rospy</a>. Поле <code>range</code> содержит метры. Если за 3 с нет сообщения, скрипт напишет об этом.</p>
+
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import rospy
+from sensor_msgs.msg import Range
+
+rospy.init_node('distance')  # Подключаемся к ROS 2
+try:
+    msg = rospy.wait_for_message('/rangefinder/range', Range, timeout=3)
+    print(f'{msg.range:.2f} м')  # Оставляем две цифры после запятой
+except rospy.ROSException:
+    print('Нет свежего замера')  # Расстояние неизвестно
+finally:
+    rospy.signal_shutdown('Готово')  # Закрываем узел</code></pre></div>
+
+<h2 id="topics">Какие сообщения приходят</h2>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Топик</th><th>Условие публикации</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>/rangefinder/range</code></td><td>Свежий положительный замер с разрешённым статусом в настроенных пределах. MAVROS передаёт его в PX4 через <code>distance_sensor</code> с ID 1.</td></tr>
+    <tr><td><code>/rangefinder/range/ground</code></td><td>Копия принятого замера только при расстоянии строго меньше 0,05 м. В этом сообщении <code>max_range</code> равен 0,05 м.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Оба топика имеют тип <code>sensor_msgs/msg/Range</code> и профиль <code>sensor_data</code> (BEST_EFFORT). Узел отбрасывает неподходящие показания без публикации. Тишина может означать слабый сигнал или отсутствие датчика. Не подставляйте ноль и не используйте старое значение как новое.</p>
+
+<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>ros2 topic echo /rangefinder/range --once --qos-reliability best_effort
+ros2 topic hz /rangefinder/range</code></pre></div>
+
+<h2 id="settings">Параметры VL53L1X</h2>
+
+<p>Включение задаёт <code>features.rangefinder: true</code>. В <code>~/clover.yaml</code> датчик использует шину I²C 1 и адрес 41 (0x29). Проверьте подключение при снятом питании. Штатный датчик смотрит вниз, на 5 см ниже начала <code>base_link</code>.</p>
+
+<div class="code-block"><div class="code-head"><span>yaml</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>rangefinder:
   i2c_bus: 1
-  i2c_address: 41          # 0x29
-  ranging_mode: 3          # Long, рабочий диапазон в конфиге 0.03–4 м
+  i2c_address: 41
+  ranging_mode: 3
   frame_id: rangefinder
   topic: /rangefinder/range
-  publish_rate: 15.0
-  min_range: 0.03
-  max_range: 4.0</code></pre></div>
+  timing_budget_ms: 100
+  min_signal: 0.4
+  pass_statuses: [0, 6, 11]
+  min_range: 0.0
+  max_range: 4.0
+  field_of_view: 0.471239</code></pre></div>
 
-<p>Узел публикует все измерения (включая бесконечность для выхода за пределы и <code>NaN</code> при отсутствии данных) в <code>/rangefinder/range</code>, а проверенные валидные измерения — в <code>/rangefinder/valid</code>, откуда их автоматически забирает плагин <code>distance_sensor</code> в MAVROS 2.</p>
+<p><code>ranging_mode: 3</code> включает дальний режим. <code>timing_budget_ms</code> даёт 100 мс на измерение. Драйвер начинает с периода 104 мс и может его увеличить. Частота зависит также от числа принятых измерений. Прямой интерфейс ST задаёт порог сигнала 0,4 MCPS. При резервном доступе через библиотеку действуют её настройки сигнала.</p>
 
-<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div><pre><code># Проверить наличие датчика на шине I2C (должен быть адрес 29)
-i2cdetect -y 1
+<p>Статус 7 отбрасывается. При штатных границах нулевое расстояние отбрасывается, а 4,0 м допускается. <code>field_of_view</code> указывает угол обзора в радианах. Дальность зависит от поверхности и света.</p>
 
-# Просмотр показаний в терминале
-ros2 topic echo /rangefinder/range --qos-reliability best_effort</code></pre></div>
+<p>Если показания пропали, проверьте препятствия перед датчиком и журнал. Дальномер нужен <a href="optical_flow.html">Optical Flow</a> и <a href="config.html#autocalib">автокалибровке</a>. Обычный замер выше 5 см не появится в дополнительном топике у земли.</p>
 
-<h2>2. Параметры PX4</h2>
-<p>Проверьте в QGroundControl, что PX4 получает расстояние до пола. В актуальных прошивках <code>EKF2_RNG_CTRL</code> задаёт, когда EKF2 использует дальномер для оценки высоты, а <code>EKF2_HGT_REF</code> выбирает опорный источник высоты. Режим <em>Range sensor</em> в качестве опорного источника подходит для ровного пола. Старые прошивки используют <code>EKF2_RNG_AID</code> и <code>EKF2_HGT_MODE</code>.</p>
-
-<h2>3. Чтение дальномера из Python (ROS 2)</h2>
-<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div><pre><code>#!/usr/bin/env python3
-import math
-import rclpy
-from rclpy.executors import ExternalShutdownException
-from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
-from sensor_msgs.msg import Range
-
-
-class RangeReader(Node):
-    def __init__(self) -&gt; None:
-        super().__init__(&quot;range_reader&quot;)
-        self.last_range = math.nan
-        self.create_subscription(Range, &quot;/rangefinder/range&quot;, self.on_range, qos_profile_sensor_data)
-
-    def on_range(self, msg: Range) -&gt; None:
-        if math.isfinite(msg.range) and msg.min_range &lt;= msg.range &lt;= msg.max_range:
-            self.last_range = msg.range
-            self.get_logger().info(f&quot;Расстояние: {msg.range:.3f} м&quot;, throttle_duration_sec=0.5)
-
-
-def main() -&gt; None:
-    rclpy.init()
-    node = RangeReader()
-    try:
-        rclpy.spin(node)
-    except (KeyboardInterrupt, ExternalShutdownException):
-        pass
-    finally:
-        node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
-
-
-if __name__ == &quot;__main__&quot;:
-    main()</code></pre></div>
-
-<h3>Однократное чтение дистанции</h3>
-<p>Вызовите эту функцию из <code>main()</code> после <code>rclpy.init()</code>, передав свой узел, который ещё не запущен в executor. При отсутствии допустимого измерения функция вернёт <code>NaN</code>.</p>
-<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div><pre><code>import math
-import time
-
-import rclpy
-from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
-from sensor_msgs.msg import Range
-
-
-def read_range_once(node: Node, timeout_sec: float = 2.0) -&gt; float:
-    distance = math.nan
-
-    def on_range(msg: Range) -&gt; None:
-        nonlocal distance
-        if math.isfinite(msg.range) and msg.min_range &lt;= msg.range &lt;= msg.max_range:
-            distance = msg.range
-
-    sub = node.create_subscription(Range, &quot;/rangefinder/range&quot;, on_range, qos_profile_sensor_data)
-    try:
-        deadline = time.monotonic() + timeout_sec
-        while rclpy.ok() and math.isnan(distance):
-            remaining = deadline - time.monotonic()
-            if remaining &lt;= 0.0:
-                break
-            rclpy.spin_once(node, timeout_sec=min(0.05, remaining))
-        return distance
-    finally:
-        node.destroy_subscription(sub)</code></pre></div>
+<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>journalctl -u clover -b --no-pager | grep -i vl53l1x</code></pre></div>
 
         <nav class="docs-pager" aria-label="Навигация по страницам">
           <a class="pager-link prev" href="mavros.html"><small>← Назад</small><strong>MAVROS 2</strong></a>

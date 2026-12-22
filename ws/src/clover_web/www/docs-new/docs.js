@@ -3,7 +3,13 @@
   "use strict";
 
   const root = document.documentElement;
-  const savedTheme = localStorage.getItem("clover-docs-theme");
+  // Browsers may block storage when opening an HTML file directly.
+  let savedTheme;
+  try {
+    savedTheme = localStorage.getItem("clover-docs-theme");
+  } catch {
+    savedTheme = null;
+  }
   if (savedTheme === "light" || savedTheme === "dark") {
     root.setAttribute("data-theme", savedTheme);
   }
@@ -20,7 +26,11 @@
     themeBtn.addEventListener("click", () => {
       const next = root.getAttribute("data-theme") === "light" ? "dark" : "light";
       root.setAttribute("data-theme", next);
-      localStorage.setItem("clover-docs-theme", next);
+      try {
+        localStorage.setItem("clover-docs-theme", next);
+      } catch {
+        // Keep the theme for the current page when storage is unavailable.
+      }
       syncThemeLabel();
     });
   }
@@ -165,7 +175,7 @@
 
     function runSearch() {
       const raw = searchInput.value.trim();
-      const query = raw.toLocaleLowerCase();
+      const query = raw.toLocaleLowerCase().replace(/^clover(?:client)?\./, "").replace(/\(\)$/, "");
       resultsBox.replaceChildren();
       if (query.length < 2) {
         resultsBox.classList.remove("open");
@@ -182,7 +192,9 @@
           if (hayTitle.includes(tok)) score += 10;
           if (hayBody.includes(tok)) score += 2;
         }
-        scored.push({ page, score });
+        const heading = page.headings?.find(({ title }) => title.toLocaleLowerCase() === query);
+        if (heading) score += 20;
+        scored.push({ page, heading, score });
       }
       scored.sort((a, b) => b.score - a.score);
       if (!scored.length) {
@@ -191,10 +203,14 @@
         empty.textContent = "Ничего не найдено";
         resultsBox.append(empty);
       } else {
-        for (const { page } of scored.slice(0, 8)) {
+        for (const { page, heading } of scored.slice(0, 8)) {
           const link = document.createElement("a");
           link.className = "search-item";
-          link.href = page.href;
+          link.href = heading ? page.href + "#" + heading.id : page.href;
+          link.addEventListener("click", () => {
+            toggleMenu(false);
+            resultsBox.classList.remove("open");
+          });
           const title = document.createElement("span");
           title.className = "search-item-title";
           title.textContent = page.title;

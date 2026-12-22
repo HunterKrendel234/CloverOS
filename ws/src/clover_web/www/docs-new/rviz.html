@@ -45,47 +45,53 @@
 
       <main class="docs-content">
         <h1>Визуализация: панель, RViz2 и rqt</h1>
-        <p class="docs-lead">Встроенная 3D-панель CloverOS без настройки ПК, а также подключение десктопных инструментов ROS 2 (RViz2 и rqt).</p>
-        
-<p><strong>Простыми словами.</strong> Для первой проверки откройте «3D визуализация» в браузере. Там видно положение дрона относительно меток, высоту и наклон. RViz2 и rqt пригодятся позже, когда нужно посмотреть дерево координат или построить график датчика.</p>
+<p class="docs-lead">Для проверки положения, высоты и наклона достаточно браузера. RViz2 и rqt на компьютере пригодятся для просмотра отдельных систем координат и графиков.</p>
 
-<h2>1. Встроенная веб-визуализация (без установки ROS на ПК)</h2>
-<p>В большинстве задач вам больше не нужен компьютер с Ubuntu и RViz: в веб-панель <code>http://192.168.11.1/</code> уже встроены:</p>
-<ul>
-  <li><strong>3D визуализация</strong> (Three.js, офлайн) — модель дрона, ориентация, высота, вектор скорости, целевая точка, 3D-рамки меток и текстура реальной карты ArUco на полу.</li>
-  <li><strong>Изображения</strong> — все видеопотоки камеры, <code>aruco detect debug</code> и <code>optical flow</code> (заменяет <code>rqt_image_view</code>).</li>
-  <li><strong>Топики и Логи</strong> — живой просмотр сообщений любого топика ROS 2 и логов <code>/rosout</code> / <code>journalctl</code>.</li>
-</ul>
+<h2>Что показывает 3D визуализация</h2>
 
-<h2>2. Подключение RViz2 и rqt с ПК на Ubuntu 24.04</h2>
-<p>Если вам всё же нужны профессиональные десктопные инструменты <strong>RViz2</strong>, <strong>rqt_plot</strong> или <strong>rqt_graph</strong> на ноутбуке с установленным <code>ros-jazzy-desktop</code>:</p>
+<p>В панели выберите «3D визуализация». Нос и оси модели показывают ориентацию, стрелка скорости помогает увидеть направление движения. Цвет ленты берётся из <code>/led/state</code>.</p>
 
-<div class="callout note">
-  <strong>Важно про сетевую изоляцию DDS</strong>
-  По умолчанию в <code>~/clover_ws/install/clover_bringup/share/clover_bringup/config/cyclonedds.xml</code> сетевой интерфейс ограничен локальным <code>lo</code> (<code>127.0.0.1</code>), чтобы ROS-трафик не забивал Wi-Fi. Для работы по сети настройте CycloneDDS на обоих устройствах: выберите сетевой интерфейс общей сети вместо <code>lo</code> и настройте обнаружение по адресам устройств вместо <code>127.0.0.1</code> в <code>Peers</code>. Используйте одинаковый <code>ROS_DOMAIN_ID</code>. Укажите путь к сетевой конфигурации в <code>CYCLONEDDS_URI</code> и перезапустите процессы, которые должны использовать эту сеть.
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Режим</th><th>Как читать сцену</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><a href="optical_flow.html">Optical Flow</a></td><td>X и Y модели зафиксированы на нуле. Высота берётся с дальномера, при отсутствии свежего замера используется Z локальной позиции. Наклон и скорость приходят из MAVROS.</td></tr>
+    <tr><td><a href="aruco.html#first-hover">ArUco Map</a></td><td>Модель использует свежую оценку положения по карте. Сравните номера и повороты меток, луч дальномера и активную цель полёта.</td></tr>
+  </tbody>
+</table>
 </div>
 
-<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div><pre><code># На компьютере с Ubuntu 24.04 и ROS 2 Jazzy (в одной сети с дроном):
-source /opt/ros/jazzy/setup.bash
+<p>Если на карте видны метки, а позиция не обновляется, сравните сохранённую карту <code>/aruco_map/map</code> с живым потоком <code>/aruco_map/pose</code>. На вкладке «Изображения» проверьте кадры детектора. Для просмотра без сети ROS на ПК используйте также «Топики» и «Логи».</p>
+
+<h2 id="dds">Почему RViz2 на ноутбуке не видит дрон</h2>
+
+<p>CycloneDDS доставляет сообщения ROS 2. На дроне он использует локальный интерфейс <code>lo</code> и адрес <code>127.0.0.1</code>. Многоадресный поиск выключен. Подключения к Wi-Fi и совпадающего <code>ROS_DOMAIN_ID</code> недостаточно для обнаружения узлов.</p>
+
+<div class="callout warn"><strong>Настройка для стенда</strong>
+Используйте изолированную доверенную сеть и снимите винты. Доступ к ROS 2 может открыть и полётные сервисы. Сохраните исходную конфигурацию, после диагностики верните локальный режим.</div>
+
+<ol>
+  <li>На ПК подготовьте Ubuntu с ROS 2 Jazzy, RViz2, rqt и <code>rmw_cyclonedds_cpp</code>. Графические приложения запускайте на ПК.</li>
+  <li>Сохраните копию <code>~/clover_ws/install/clover_bringup/share/clover_bringup/config/cyclonedds.xml</code> на дроне. Штатный launch использует этот файл. Подготовьте на ПК свой <code>~/cyclonedds-lan.xml</code>.</li>
+  <li>В обоих файлах выберите интерфейс общей сети вместо <code>lo</code>. В <code>Discovery/Peers</code> добавьте адрес второго устройства, сохранив связь местных процессов. Проверьте обмен UDP. На земле перезапустите процессы, читающие эти настройки.</li>
+  <li>На ПК укажите путь к подготовленному файлу. До запуска графических приложений убедитесь, что <code>ros2 topic list</code> видит топики дрона.</li>
+</ol>
+
+<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>source /opt/ros/jazzy/setup.bash
 export ROS_DOMAIN_ID=0
 export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
-export CYCLONEDDS_URI=&quot;file://$HOME/cyclonedds-lan.xml&quot;  # ваш файл для сети
+export CYCLONEDDS_URI="file://$HOME/cyclonedds-lan.xml"
+ros2 topic list
+rviz2</code></pre></div>
 
-# Запуск RViz2 (установите Fixed Frame = map или aruco_map, добавьте TF, Pose, Range, Image)
-rviz2 &amp;
+<h2>Что добавить в RViz2</h2>
 
-# Запуск rqt и отдельных плагинов
-rqt &amp;
-ros2 run rqt_image_view rqt_image_view &amp;
-ros2 run rqt_plot rqt_plot /rangefinder/range/range</code></pre></div>
+<p>Выберите Fixed Frame <code>map</code>, добавьте TF и Pose для <code>/mavros/local_position/pose</code>. Для дальномера добавьте Range, для камеры Image с надёжностью Best Effort. Используйте <code>aruco_map</code> после <a href="aruco.html#vpe">подтверждения привязки</a>. Для типов <code>clover_msgs</code> на ПК нужны соответствующие интерфейсы.</p>
 
-<h3>Советы по настройке RViz2</h3>
-<ul>
-  <li>Установите <strong>Fixed Frame</strong> в <code>map</code> или <code>aruco_map</code>.</li>
-  <li>Добавьте отображение <strong>TF</strong> — вы увидите все оси координат (<code>base_link</code>, <code>body</code>, <code>main_camera_optical</code>, <code>aruco_N</code>).</li>
-  <li>Добавьте <strong>Range</strong> (топик <code>/rangefinder/range</code>, Reliability: <em>Best Effort</em>) для визуализации конуса дальномера.</li>
-  <li>Для видео по Wi-Fi откройте поток HD (JPEG 960×720, 5 кадров/с) на вкладке «Изображения». Сырые кадры через DDS занимают больше пропускной способности.</li>
-</ul>
+<p>В терминале с теми же переменными запустите <code>rqt_graph</code> для связей между узлами или <code>rqt_plot /rangefinder/range/range</code> для графика расстояния. Большие потоки изображений увеличивают нагрузку на Wi-Fi.</p>
 
         <nav class="docs-pager" aria-label="Навигация по страницам">
           <a class="pager-link prev" href="sonar.html"><small>← Назад</small><strong>Ультразвуковой дальномер HC-SR04</strong></a>

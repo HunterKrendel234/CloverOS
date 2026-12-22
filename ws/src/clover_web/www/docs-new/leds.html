@@ -45,115 +45,107 @@
 
       <main class="docs-content">
         <h1>Светодиодная лента WS281x</h1>
-        <p class="docs-lead">Подключение адресуемой RGB-ленты WS281x, настройка в ~/clover.yaml, эффекты /led/set_effect и чтение состояния /led/state.</p>
-        
-<p><strong>Простыми словами.</strong> Лента показывает состояние дрона. По её цвету можно узнать режим полёта, а красное мигание сообщает о проблеме.</p>
+<p class="docs-lead">Лентой WS281x управляет отдельная служба clover-led. Команда задаёт эффект и цвет сразу для всех диодов.</p>
 
-<p>Адресуемая светодиодная лента <strong>WS281x</strong> позволяет отображать этапы полётной программы, найденные объекты и световые эффекты. В CloverOS её обслуживает выделенная служба <code>clover-led.service</code> (узел <code>led_node</code> из <code>clover_peripherals</code>).</p>
+<h2>Включить зелёный свет</h2>
 
-<div class="callout warn">
-  <strong>Питание ленты</strong>
-  Подключайте питание <code>+5V</code> светодиодной ленты к силовому BEC на плате распределения питания, а не к пинам питания Raspberry Pi, иначе под нагрузкой возможны просадки напряжения и перезагрузка. Сигнальный провод <code>DIN</code> подключается к <strong>GPIO21</strong>.
+<p>Цвет задают три числа RGB от 0 до 255. Первое отвечает за красный, второе за зелёный, третье за синий. <code>fill</code> включает постоянный свет. Проверить свет можно с выключенными моторами.</p>
+
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>import rclpy
+from clover_peripherals.clover_client import CloverClient
+
+rclpy.init()              # Подключаемся к ROS 2
+clover = CloverClient()   # Создаём клиент
+try:
+    reply = clover.set_effect('fill', r=0, g=80, b=0)  # Зелёный
+    print(reply.success, reply.message)               # Принял ли узел команду
+finally:
+    clover.destroy_node()  # Освобождаем узел
+    rclpy.try_shutdown()   # Завершаем работу с ROS 2</code></pre></div>
+
+<p>Клиент вызывает <code>/led/set_effect</code>. Каналы, которые вы не задали, равны нулю. Вызов <code>clover.set_effect()</code> задаёт чёрный цвет и гасит ленту. <a href="simple_offboard.html#effect">Полная сигнатура</a> включает и лимит ожидания ответа.</p>
+
+<h2 id="effects">Все восемь эффектов</h2>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Эффект</th><th>Что увидите</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>fill</code></td><td>Вся лента сразу меняет цвет. Чёрный гасит её.</td></tr>
+    <tr><td><code>blink</code></td><td>Мигание с частотой 2 Гц.</td></tr>
+    <tr><td><code>blink_fast</code></td><td>Быстрое мигание с частотой 4 Гц.</td></tr>
+    <tr><td><code>fade</code></td><td>Плавный переход от прежних цветов к новому за 0,5 с.</td></tr>
+    <tr><td><code>wipe</code></td><td>За 0,5 с цвет последовательно заполняет ленту.</td></tr>
+    <tr><td><code>flash</code></td><td>Две вспышки с шагом фаз 0,1 с, затем возврат к прежнему эффекту.</td></tr>
+    <tr><td><code>rainbow</code></td><td>Разные цвета бегут по ленте, цикл 5 с.</td></tr>
+    <tr><td><code>rainbow_fill</code></td><td>Все диоды одновременно меняют цвет, цикл 5 с.</td></tr>
+  </tbody>
+</table>
 </div>
 
-<h2>1. Настройка в <code>~/clover.yaml</code></h2>
-<div class="code-block"><div class="code-head"><span>yaml</span><button class="code-copy" type="button">Копировать</button></div><pre><code>features:
-  leds: true
+<p>Для радуги можно пропустить RGB. В терминале можно вызвать те же эффекты. Дополнительная команда <code>off</code> в утилите означает <code>fill 0 0 0</code>. В Python используйте <code>fill</code>. Запускайте команды по одной.</p>
 
-led:
-  led_count: 72          # количество светодиодов в ленте
-  gpio_pin: 21           # сигнальный пин (по умолчанию GPIO21)
-  brightness: 64         # яркость 0..255
+<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>ros2 run clover_peripherals clover-led blink 0 0 120
+ros2 run clover_peripherals clover-led rainbow
+ros2 run clover_peripherals clover-led off</code></pre></div>
+
+<h2 id="signals">Сигналы от PX4</h2>
+
+<p>При запуске лента белая. По умолчанию <code>led_notify: true</code> разрешает автоматические сигналы. После подключения PX4 без активного пульта обычно появляется радуга. При активном пульте цвет указывает на режим.</p>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Режим или событие</th><th>Что видно</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>ACRO</td><td>Оранжевый, RGB (245, 155, 0).</td></tr>
+    <tr><td>STABILIZED</td><td>Зелёный, RGB (30, 180, 50).</td></tr>
+    <tr><td>ALTCTL</td><td>Жёлтый, RGB (255, 255, 40).</td></tr>
+    <tr><td>POSCTL</td><td>Синий, RGB (50, 100, 220).</td></tr>
+    <tr><td>OFFBOARD</td><td>Фиолетовый, RGB (220, 20, 250).</td></tr>
+    <tr><td>Связь с PX4 потеряна</td><td>Мигание цветом (255, 50, 50).</td></tr>
+    <tr><td>Низкий заряд</td><td>Быстрое красное мигание при напряжении ниже 3,6 В на ячейку.</td></tr>
+    <tr><td>Автокалибровка</td><td><a href="config.html#autocalib">Быстрое оранжевое мигание</a>.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Для предупреждения о батарее узел берёт минимальное пригодное напряжение ячейки. Если доступно только общее напряжение, оно делится на <code>battery_cell_count</code>. Пользовательский эффект может сохраниться при переходе в OFFBOARD. Сверяйте режим в панели.</p>
+
+<h2>Параметры ленты и состояние</h2>
+
+<p>Для запуска службы нужен <code>features.leds: true</code>. В разделе <code>led</code> файла <code>~/clover.yaml</code> заданы следующие основные параметры.</p>
+
+<div class="code-block"><div class="code-head"><span>yaml</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>led:
+  led_count: 72
+  gpio_pin: 21
+  brightness: 64
   hardware_enabled: true
+  startup_effect: fill
+  startup_rgb: [255, 255, 255]
   led_notify: true
+  low_battery_cell_voltage: 3.6
+  battery_cell_count: 3
   blink_rate: 2.0
   blink_fast_rate: 4.0
   fade_period: 0.5
   wipe_period: 0.5
   flash_delay: 0.1
   rainbow_period: 5.0</code></pre></div>
-<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div><pre><code>sudo systemctl restart clover-led</code></pre></div>
 
-<h3>Автоматические сигналы Clover v0.25</h3>
-<p>При <code>led_notify: true</code> (по умолчанию) лента показывает события от полётного контроллера. Их можно увидеть и на кольце дрона во вкладке «3D визуализация».</p>
-<div class="table-wrap">
-  <table>
-    <thead><tr><th>Состояние</th><th>Цвет или эффект</th></tr></thead>
-    <tbody>
-      <tr><td>Загрузка</td><td>Белый</td></tr>
-      <tr><td>PX4 подключён, пульт (RC) выключен</td><td>Радуга сразу после подключения</td></tr>
-      <tr><td><code>STABILIZED</code></td><td>Зелёный</td></tr>
-      <tr><td><code>ALTCTL</code></td><td>Жёлтый</td></tr>
-      <tr><td><code>POSCTL</code></td><td>Синий</td></tr>
-      <tr><td><code>OFFBOARD</code></td><td>Фиолетовый</td></tr>
-      <tr><td><code>ACRO</code></td><td>Оранжевый</td></tr>
-      <tr><td>Потеря связи с PX4 / низкий заряд</td><td>Красное мигание / быстрое красное мигание</td></tr>
-    </tbody>
-  </table>
-</div>
-<p>При активном пульте лента показывает цвет текущего режима. События PX4 могут сменить эффект, заданный вручную. Порог низкого заряда по умолчанию составляет 3,6 В на элемент.</p>
+<p>Узел публикует <code>clover_msgs/msg/LedState</code> при изменениях и дважды в секунду. В <code>/led/state</code> видны эффект, средний цвет диодов и флаг <code>active</code>. Он равен <code>true</code>, если светится хотя бы один диод по расчёту программы. При мигании он меняется. Профиль Transient Local сохраняет последний результат для новых подписчиков.</p>
 
-<h2>2. Сервис <code>/led/set_effect</code> и доступные эффекты</h2>
-<ul>
-  <li><code>fill</code> (или пустая строка) — сплошная заливка цветом <code>(r, g, b)</code>; нули <code>0, 0, 0</code> выключают ленту.</li>
-  <li><code>blink</code> / <code>blink_fast</code> — обычное и быстрое мигание.</li>
-  <li><code>fade</code> — плавный переход в новый цвет.</li>
-  <li><code>wipe</code> — последовательное «надвигание» нового цвета по ленте.</li>
-  <li><code>flash</code> — двойная вспышка цветом с автоматическим возвратом к предыдущему эффекту.</li>
-  <li><code>rainbow</code> / <code>rainbow_fill</code> — бегущая радуга и синхронная переливающаяся заливка.</li>
-</ul>
+<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>ros2 topic echo /led/state --once --qos-durability transient_local
+systemctl status clover-led --no-pager</code></pre></div>
 
-<h3>Управление из Python (ROS 2)</h3>
-<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div><pre><code>#!/usr/bin/env python3
-import time
-
-import rclpy
-from rclpy.executors import ExternalShutdownException
-from clover_peripherals.clover_client import CloverClient
-
-
-def main() -&gt; None:
-    rclpy.init()
-    clover = CloverClient(&quot;led_demo&quot;)
-    try:
-        for effect, rgb, duration in (
-            (&quot;fill&quot;, (255, 0, 0), 2.0),
-            (&quot;fade&quot;, (0, 0, 255), 2.0),
-            (&quot;flash&quot;, (255, 0, 0), 2.0),
-            (&quot;blink&quot;, (255, 255, 255), 3.0),
-            (&quot;rainbow&quot;, (0, 0, 0), 3.0),
-            (&quot;fill&quot;, (0, 0, 0), 0.0),
-        ):
-            result = clover.set_effect(effect, *rgb)
-            if not result.success:
-                raise RuntimeError(result.message)
-            time.sleep(duration)
-    except (KeyboardInterrupt, ExternalShutdownException):
-        pass
-    finally:
-        clover.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
-
-
-if __name__ == &quot;__main__&quot;:
-    main()</code></pre></div>
-
-<h3>Управление из командной строки</h3>
-<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div><pre><code># Через удобную CLI-утилиту CloverOS
-clover-led fade 0 0 255
-clover-led rainbow
-clover-led off
-
-# Напрямую через ros2 service call
-ros2 service call /led/set_effect clover_msgs/srv/SetLEDEffect &quot;{effect: &#x27;fade&#x27;, r: 0, g: 0, b: 255}&quot;
-ros2 service call /led/set_effect clover_msgs/srv/SetLEDEffect &quot;{effect: &#x27;rainbow&#x27;}&quot; </code></pre></div>
-
-<h2>3. Чтение текущего состояния ленты (<code>/led/state</code>)</h2>
-<p>Текущее состояние (эффект, усреднённый RGB-цвет и флаг активности) публикуется в топик <code>/led/state</code> (<code>clover_msgs/msg/LedState</code>, <code>TRANSIENT_LOCAL</code>) и автоматически отображается на светодиодном кольце дрона в 3D-визуализации веб-панели.</p>
-<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div><pre><code>ros2 topic echo /led/state --qos-durability transient_local --qos-reliability reliable --once</code></pre></div>
-
-<p>Для попиксельных анимаций используется режим <a href="wifi.html">Clever Show</a>.</p>
+<p>При <code>hardware_enabled: false</code> или ошибке запуска драйвера сервис и топик могут работать программно. Если цвет в панели меняется, а лента тёмная, проверьте журнал <code>journalctl -u clover-led -b</code> и питание ленты при выключенном дроне.</p>
 
         <nav class="docs-pager" aria-label="Навигация по страницам">
           <a class="pager-link prev" href="laser.html"><small>← Назад</small><strong>Лазерный дальномер VL53L1X</strong></a>

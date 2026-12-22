@@ -45,41 +45,89 @@
 
       <main class="docs-content">
         <h1>Настройка камеры</h1>
-        <p class="docs-lead">Фокусировка, настройка ориентации camera_tf в ~/clover.yaml, захват 960×720 → 320×240 и калибровка OV5647 fisheye.</p>
-        
-<p><strong>Простыми словами.</strong> Камере нужны резкое изображение, верное направление и калибровка объектива. Калибровка описывает искажения широкоугольного объектива, а <code>camera_tf</code> сообщает, где камера закреплена и куда смотрит. По этим данным <a href="aruco.html">ArUco</a> и <a href="optical_flow.html">Optical Flow</a> могут правильно вычислять движение дрона.</p>
+<p class="docs-lead">Начните с резкости кадра. Затем проверьте выдержку, размеры изображения и положение камеры на корпусе. Все четыре параметра влияют на распознавание меток.</p>
 
-<h2>1. Настройка фокуса камеры</h2>
+<h2>Проверка без полёта</h2>
+
 <ol>
-  <li>Откройте веб-панель (<code>http://192.168.11.1/</code>) → вкладка <strong>«Изображения»</strong> → выберите поток <strong>HD</strong> (<code>960×720</code>) для максимальной чёткости.</li>
-  <li>Вращая объектив камеры, добейтесь резкого изображения объектов на рабочей высоте полёта (обычно 1.5–3 м).</li>
+  <li>Выключите питание, снимите винты, проверьте шлейф CSI и крепление камеры. Включите дрон.</li>
+  <li>В панели откройте «Изображения» и переключитесь на HD. Поместите лист с мелким текстом или меткой на рабочем расстоянии от объектива.</li>
+  <li>Проверьте резкость в центре и у краёв. Если объектив регулируется, понемногу меняйте фокус. Не трогайте шлейф при включённом питании.</li>
+  <li>Сравните неподвижный кадр с кадром при движении листа. Если смазаны только движущиеся детали, попробуйте более короткую выдержку.</li>
 </ol>
 
-<h2>2. Настройка расположения и ориентации (<code>camera_tf</code>)</h2>
-<p>Положение камеры на корпусе задаётся в секции <code>camera_tf</code> файла <code>~/clover.yaml</code>. Эта настройка связывает оси корпуса (<code>base_link</code>) с осями изображения (<code>main_camera_optical</code>).</p>
-<ul>
-  <li>Ось <strong>X</strong> камеры направлена направо на изображении;</li>
-  <li>Ось <strong>Y</strong> — вниз на изображении;</li>
-  <li>Ось <strong>Z</strong> — вперёд от плоскости матрицы (вдоль направления обзора).</li>
-</ul>
+<h2 id="exposure">Захват и выдержка</h2>
 
-<p>Сдвиги <code>x, y, z</code> указываются в метрах, углы <code>roll, pitch, yaw</code> — в радианах (применяются в порядке <code>static_transform_publisher</code> ROS 2).</p>
+<p>Выдержка определяет, как долго сенсор собирает свет для одного кадра. В <code>~/clover.yaml</code> для OV5647 выбран режим сенсора <code>1296:972</code> с полем зрения 4:3. В ROS 2 камера отдаёт 960×720 в формате YUYV. Числа в <code>ExposureTime</code> указаны в микросекундах.</p>
 
-<h3>Типовые варианты крепления камеры</h3>
+<div class="code-block"><div class="code-head"><span>yaml</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>camera_ros:
+  role: video
+  width: 960
+  height: 720
+  sensor_mode: "1296:972"
+  format: YUYV
+  frame_id: main_camera_optical
+  camera_info_file: fisheye_cam_960x720.yaml
+  ExposureTimeMode: 1
+  AnalogueGainMode: 0
+  ExposureTime: 5000
+  Sharpness: 1.5
+  Contrast: 1.0
+  NoiseReductionMode: 1
+  use_node_time: false
+  FrameDurationLimits: [33333, 33333]</code></pre></div>
+
 <div class="table-wrap">
-  <table>
-    <thead><tr><th>Положение камеры</th><th>x, y, z (м)</th><th>roll</th><th>pitch</th><th>yaw</th></tr></thead>
-    <tbody>
-      <tr><td><strong>Вниз, шлейф назад</strong> (стандарт Clover 4)</td><td><code>0.05, 0.0, -0.07</code></td><td><code>3.1415926</code></td><td><code>0.0</code></td><td><code>-1.5707963</code></td></tr>
-      <tr><td><strong>Вниз, шлейф вперёд</strong></td><td><code>0.05, 0.0, -0.07</code></td><td><code>3.1415926</code></td><td><code>0.0</code></td><td><code>1.5707963</code></td></tr>
-      <tr><td><strong>Вверх, шлейф назад</strong> (навигация по потолку)</td><td><code>0.05, 0.0, 0.07</code></td><td><code>0.0</code></td><td><code>0.0</code></td><td><code>-1.5707963</code></td></tr>
-      <tr><td><strong>Вверх, шлейф вперёд</strong></td><td><code>0.05, 0.0, 0.07</code></td><td><code>0.0</code></td><td><code>0.0</code></td><td><code>1.5707963</code></td></tr>
-    </tbody>
-  </table>
+<table>
+  <thead>
+    <tr><th>Условия</th><th>Значение</th><th>Результат</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Яркий зал</td><td><code>ExposureTime: 1500</code></td><td>1,5 мс. Чётче при движении, кадр темнее.</td></tr>
+    <tr><td>Обычный свет</td><td><code>ExposureTime: 5000</code></td><td>Штатные 5 мс с автоматическим усилением.</td></tr>
+    <tr><td>Тёмное помещение</td><td><code>ExposureTime: 8500</code></td><td>8,5 мс. Больше света, выше риск смазывания.</td></tr>
+  </tbody>
+</table>
 </div>
 
-<div class="code-block"><div class="code-head"><span>yaml</span><button class="code-copy" type="button">Копировать</button></div><pre><code># Секция в ~/clover.yaml (пример по умолчанию: вниз, шлейф назад)
-camera_tf:
+<p><code>ExposureTimeMode: 1</code> фиксирует выдержку, <code>AnalogueGainMode: 0</code> оставляет усиление автоматическим. Оставьте только одну активную строку <code>ExposureTime</code>. При слабом освещении сначала добавьте света.</p>
+
+<h2 id="streams">Два потока из одной камеры</h2>
+
+<p>Узел <code>camera_splitter</code> получает <code>/main_camera/image_raw_original</code> и <code>/main_camera/camera_info_original</code>. Он уменьшает кадр и пересчитывает параметры камеры для основного потока. HD сохраняет исходный размер. Для обоих выходов используется BGR8 при штатном захвате YUYV.</p>
+
+<div class="code-block"><div class="code-head"><span>yaml</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>camera_splitter:
+  output_width: 320
+  output_height: 240
+  output_fps: 35.0
+  throttled_fps: 5.0
+  jpeg_quality: 85</code></pre></div>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Топик</th><th>Размер и частота</th><th>Назначение</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>/main_camera/image_raw</code></td><td>320×240, до 35 FPS</td><td>Основной поток для ArUco и Optical Flow.</td></tr>
+    <tr><td><code>/main_camera/camera_info</code></td><td>Для 320×240</td><td>Параметры объектива для уменьшенного кадра.</td></tr>
+    <tr><td><code>/main_camera/image_raw_throttled</code></td><td>960×720, до 5 FPS</td><td>Фото и QR-коды. Публикация при наличии подписчиков.</td></tr>
+    <tr><td><code>/main_camera/image_raw_throttled/compressed</code></td><td>960×720, до 5 FPS</td><td>JPEG с качеством 85 для HD в панели.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<div class="callout note"><strong>Почему на выходе около 30 FPS</strong>
+<code>output_fps: 35.0</code> ограничивает частоту сверху. <code>FrameDurationLimits: [33333, 33333]</code> задаёт период около 33,3 мс. Камера выдаёт примерно 30 кадров/с, делитель не создаёт дополнительные кадры.</div>
+
+<h2 id="mount">Геометрия и калибровка</h2>
+
+<p>Файл <code>~/camera_info/fisheye_cam_960x720.yaml</code> описывает оптику и искажения. При смене объектива или разрешения используйте подходящую калибровку. В <code>camera_tf</code> задаётся положение оптического центра относительно корпуса, сдвиги в метрах и углы в радианах.</p>
+
+<div class="code-block"><div class="code-head"><span>yaml</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>camera_tf:
   parent_frame: base_link
   child_frame: main_camera_optical
   x: 0.05
@@ -89,33 +137,11 @@ camera_tf:
   pitch: 0.0
   yaw: -1.5707963</code></pre></div>
 
-<p>После правки перезапустите стек командой <code>sudo systemctl restart clover</code> и проверьте трансформацию:</p>
-<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div><pre><code>ros2 run tf2_ros tf2_echo base_link main_camera_optical</code></pre></div>
+<p>Это крепление для камеры, направленной вниз. После <a href="config.html#yaml">перезапуска на земле</a> проверьте калибровку и частоту. Остановить вывод частоты можно клавишами Ctrl+C. Затем <a href="camera.html">сохраните снимок</a>.</p>
 
-<h2>3. Разрешение, два потока и калибровка</h2>
-<p>Узел <code>camera_ros</code> захватывает с сенсора OV5647 кадр <code>960×720</code> (4:3), а <code>camera_splitter_node</code> готовит быстрый поток для навигации и более чёткий поток для просмотра и обработки QR-кодов.</p>
-<ul>
-  <li><code>/main_camera/image_raw</code> — <strong>320×240 @ 30 FPS</strong> для ArUco, Optical Flow и OpenCV;</li>
-  <li><code>/main_camera/image_raw_throttled</code> и <code>/main_camera/image_raw_throttled/compressed</code> — <strong>960×720, 5 кадров/с</strong>. Первый топик отдаёт сырые кадры, второй передаёт те же кадры в JPEG для потока HD и просмотра с ПК.</li>
-  <li><code>/main_camera/camera_info</code> — калибровочная матрица, автоматически пересчитанная из <code>960×720</code> в <code>320×240</code>.</li>
-</ul>
-
-<div class="code-block"><div class="code-head"><span>yaml</span><button class="code-copy" type="button">Копировать</button></div><pre><code>camera_ros:
-  role: video
-  width: 960
-  height: 720
-  format: BGR888
-  frame_id: main_camera_optical
-  camera_info_file: fisheye_cam_960x720.yaml
-  FrameDurationLimits: [33333, 33333]</code></pre></div>
-
-<p>Готовая калибровка широкоугольной камеры OV5647 (<code>fisheye_cam_960x720.yaml</code>, модель <code>rational_polynomial</code>) уже встроена в образ и доступна в <code>~/camera_info/</code>. Проверить её публикацию можно командой:</p>
-<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div><pre><code>ros2 topic echo /main_camera/camera_info --qos-reliability best_effort --once</code></pre></div>
-
-<div class="callout note">
-  <strong>Если CSI-камера не определилась автоматически</strong>
-  В <code>/boot/firmware/config.txt</code> по умолчанию включён <code>camera_auto_detect=1</code>. Для некоторых сторонних модулей OV5647 или IMX219 замените эту строку на явный оверлей (<code>dtoverlay=ov5647</code> или <code>dtoverlay=imx219</code>) и перезагрузите Raspberry Pi.
-</div>
+<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>ros2 topic echo /main_camera/camera_info --once --qos-reliability best_effort
+ros2 topic hz /main_camera/image_raw</code></pre></div>
 
         <nav class="docs-pager" aria-label="Навигация по страницам">
           <a class="pager-link prev" href="config.html"><small>← Назад</small><strong>Конфиг clover.yaml и selfcheck</strong></a>

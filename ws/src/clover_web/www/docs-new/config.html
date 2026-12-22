@@ -45,70 +45,147 @@
 
       <main class="docs-content">
         <h1>Конфиг clover.yaml и selfcheck</h1>
-        <p class="docs-lead">Единый файл параметров ~/clover.yaml вместо набора launch-файлов, автокалибровка PX4 и самодиагностика.</p>
-        
-<p><strong>Простыми словами.</strong> Откройте <code>~/clover.yaml</code>, чтобы включить или выключить модуль, выбрать карту меток или настроить камеру. После правок перезапустите службу <code>clover</code>.</p>
+<p class="docs-lead">В файле ~/clover.yaml выберите нужные модули и настройте датчики. После изменения параметров проверьте работу системы на земле.</p>
 
-<h2>1. Главный файл параметров <code>~/clover.yaml</code></h2>
-<p>В начале файла перечислены модули. Значение <code>true</code> включает модуль, <code>false</code> его выключает.</p>
-<div class="code-block"><div class="code-head"><span>yaml</span><button class="code-copy" type="button">Копировать</button></div><pre><code>features:
-  camera: true           # основная CSI-камера
-  aruco: false            # общий рубильник ArUco
-  aruco_detect: false     # распознавание одиночных маркеров
-  aruco_map: false        # распознавание карты маркеров
-  aruco_vpe: false        # позиция по карте ArUco для PX4 (VPE)
-  optical_flow: true     # навигация по Optical Flow
-  rangefinder: true      # лазерный дальномер VL53L1X
-  leds: true             # светодиодная лента WS281x
-  mavros: true           # связь с PX4 через MAVROS 2
-  web: true              # web_video_server
+<h2 id="yaml">Как изменить настройки</h2>
 
-aruco:
-  map: map.txt           # файл карты из ~/maps/
-  length: 0.33           # размер стороны одиночных маркеров (м)
-  placement: floor       # floor (пол) или ceiling (потолок)
-  dictionary: 2          # 2 = DICT_4X4_250
-  known_vertical: map    # выравнивание по вертикали (map или &quot;&quot;)</code></pre></div>
+<p>Сначала сделайте резервную копию. Редактируйте существующие строки, сохраняйте отступы пробелами и избегайте повторных секций. Примеры на других страницах часто показывают только часть файла.</p>
 
-<div class="callout tip">
-  <strong>Применение правок без пересборки</strong>
-  После редактирования <code>~/clover.yaml</code>, файлов карт в <code>~/maps/</code> или калибровок в <code>~/camera_info/</code> достаточно перезапустить стек:
-  <br><code>sudo systemctl restart clover</code>
+<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>cp ~/clover.yaml ~/clover.yaml.bak
+nano ~/clover.yaml</code></pre></div>
+
+<p>Значение <code>true</code> включает функцию, <code>false</code> выключает. В исходном файле выбран Optical Flow.</p>
+
+<div class="code-block"><div class="code-head"><span>yaml</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>features:
+  camera: true
+  aruco: false
+  aruco_detect: true
+  aruco_map: false
+  aruco_vpe: false
+  optical_flow: true
+  rangefinder: true
+  leds: true
+  mavros: true
+  web: true</code></pre></div>
+
+<p><code>features.aruco_detect: true</code> разрешает детектор, но общий переключатель <code>features.aruco: false</code> блокирует запуск всех модулей ArUco. Для <a href="aruco.html#enable-aruco">полёта по карте</a> нужны камера и четыре включённых переключателя ArUco.</p>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Раздел</th><th>Основные значения</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><a href="aruco.html">aruco</a></td><td><code>map: map.txt</code>, <code>length: 0.22</code> м для одиночных меток вне карты, <code>placement: floor</code>, <code>dictionary: 2</code>, <code>known_vertical: map</code>.</td></tr>
+    <tr><td><a href="camera_setup.html">camera_ros и camera_splitter</a></td><td>Захват 960×720 YUYV. Основной поток 320×240 с пределом 35 FPS, HD 960×720 с пределом 5 FPS.</td></tr>
+    <tr><td><a href="laser.html">rangefinder</a></td><td>I²C 1, адрес 41, измерение 100 мс, диапазон до 4 м.</td></tr>
+    <tr><td><a href="leds.html">led</a></td><td><code>led_count: 72</code>, <code>gpio_pin: 21</code>, <code>brightness: 64</code>, <code>hardware_enabled: true</code>, <code>startup_effect: fill</code>, <code>startup_rgb: [255, 255, 255]</code>, <code>led_notify: true</code>.</td></tr>
+    <tr><td><a href="mavros.html">mavros</a></td><td><code>fcu_conn: auto</code>, <code>fcu_baud: 921600</code>, <code>gcs_bridge: tcp</code>, порт 5760.</td></tr>
+    <tr><td><a href="simple_offboard.html">simple_offboard</a></td><td><code>local_frame: map</code>, <code>fcu_frame: base_link</code>, <code>terrain_frame_mode: range</code>, <code>setpoint_rate: 30.0</code> Гц.</td></tr>
+  </tbody>
+</table>
 </div>
 
-<p>Четыре параметра ArUco по умолчанию выключены. Это снижает нагрузку на CPU и сохраняет непрерывную работу Optical Flow. Для полёта по карте измените эти строки в существующей секции <code>features:</code>.</p>
-<div class="code-block"><div class="code-head"><span>yaml</span><button class="code-copy" type="button">Копировать</button></div><pre><code>features:
-  aruco: true
-  aruco_detect: true
-  aruco_map: true
-  aruco_vpe: true</code></pre></div>
-<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div><pre><code>sudo systemctl restart clover</code></pre></div>
-<p>При <code>aruco_vpe: true</code> данные карты поступают в PX4, а Optical Flow автоматически приостанавливается на время поступления VPE. Для удержания позиции включите <a href="aruco.html#first-hover">слияние данных зрения в PX4</a>.</p>
+<p>Проверьте синтаксис YAML. Если ошибок нет, на земле с выключенными моторами перезапустите <code>clover</code> и проверьте журнал.</p>
 
-<h2 id="selfcheck">2. Самодиагностика (<code>selfcheck</code>) и быстрые утилиты</h2>
-<ol>
-  <li>Поставьте разоружённый дрон на ровную поверхность. Для проверки на столе снимите винты.</li>
-  <li>На вкладке «Обзор» проверьте чёткий кадр камеры, напряжение батареи и показания дальномера. На вкладке «Калибровка» проверьте связь с PX4 и состояние <code>DISARMED</code>.</li>
-  <li>В терминале запустите <code>ros2 run clover_peripherals selfcheck</code>. Если проверка сообщает об ошибке, устраните её перед полётом. Для модулей, которые вы намеренно отключили, используйте подходящие флаги пропуска.</li>
-</ol>
-<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div><pre><code># Полная проверка: FCU, поза, батарея, камера, дальномер, LED, карта ArUco, температура CPU
-ros2 run clover_peripherals selfcheck
+<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>python3 -c "import sys, yaml; yaml.safe_load(open(sys.argv[1]))" ~/clover.yaml</code></pre></div>
 
-# Проверка на столе без камеры и дальномера
-ros2 run clover_peripherals selfcheck --skip-camera --skip-rangefinder
+<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>sudo systemctl restart clover
+journalctl -u clover -b -n 40 --no-pager</code></pre></div>
 
-# Быстрые команды терминала
-clover-telemetry                      # текущая телеметрия в фрейме map
-clover-telemetry --frame aruco_map    # телеметрия относительно карты ArUco
-clover-land                           # посадка
-clover-led fill 0 255 0               # заливка LED зелёным
-clover-led rainbow                    # режим радуги
-clover-led off                        # выключить LED</code></pre></div>
+<h2 id="selfcheck">Самодиагностика и быстрые команды</h2>
 
-<h2 id="autocalib">3. Периодическая автокалибровка PX4</h2>
-<p>Поставьте разоружённый дрон на ровную поверхность и оставьте его неподвижным. Служба <code>clover-autocalib.service</code> проверяет условия через 30 секунд после подключения PX4 и затем каждые 120 секунд. При <code>ARMED</code> цикл пропускается.</p>
-<p>VL53L1X должен подтвердить, что дрон стоит на земле. По умолчанию требуется показание не дальше 0,25 м и не старше 2 с. Во время калибровки лента быстро мигает оранжевым. Если дрон сдвинуть или поднять и расстояние изменится более чем на 0,04 м либо пропадёт достоверное измерение, служба прервёт цикл и подаст красный сигнал.</p>
-<p>PX4 получает две последовательные команды <code>MAV_CMD_PREFLIGHT_CALIBRATION</code> (241) через <code>/mavros/cmd/command</code>. Сначала <code>param1=1</code> калибрует гироскоп, затем <code>param5=2</code> задаёт уровень горизонта. Настройки находятся в <code>/etc/clover/autocalib.yaml</code>. Для ручного запуска, паузы и просмотра результата откройте «Калибровка» в панели.</p>
+<p>Снимите винты и дождитесь загрузки. <code>selfcheck</code> собирает данные до 20 с по умолчанию. Сначала устраните ошибки связи и датчиков. Команды ниже запускают утилиты из пакета <code>clover_peripherals</code>.</p>
+
+<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>ros2 run clover_peripherals selfcheck
+ros2 run clover_peripherals clover-telemetry --frame map
+ros2 run clover_peripherals clover-led fill 0 80 0</code></pre></div>
+
+<p>Лимит ожидания меняется через <code>--timeout 30</code>. Для намеренно отключённых устройств есть <code>--skip-camera</code>, <code>--skip-rangefinder</code>, <code>--skip-led</code>. Пропущенная проверка не подтверждает исправность. Команда <code>ros2 run clover_peripherals clover-land</code> запрашивает посадку из OFFBOARD без ожидания выключения моторов.</p>
+
+<h3 id="estimator">Как прочитать проверку позиции PX4</h3>
+
+<p>Оцениватель положения объединяет показания датчиков. В выводе <code>selfcheck</code> строка <code>Estimator</code> показывает, какой алгоритм использует PX4. Для <code>SYS_MC_EST_GROUP</code> утилита различает 1 (LPE) и 2 (EKF2). Проверки зависят от активных источников позиции.</p>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Источник</th><th>Проверка LPE</th><th>Проверка EKF2</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><a href="optical_flow.html">Optical Flow</a></td><td>В <code>LPE_FUSION</code> установлены биты 1 и 6. <code>LPE_FLW_SCALE=1</code>.</td><td>В <code>EKF2_AID_MASK</code> установлен бит 1. <code>EKF2_OF_DELAY=0</code>.</td></tr>
+    <tr><td><a href="aruco.html#vpe">Внешняя позиция</a></td><td>В <code>LPE_FUSION</code> установлен бит 2. <code>LPE_VIS_DELAY=0</code>.</td><td>В <code>EKF2_AID_MASK</code> установлены биты 3 и 4. <code>EKF2_EV_DELAY=0</code>.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Для Optical Flow также проверяется <code>SENS_FLOW_ROT=0</code>. Нумерация битов идёт с нуля. Один параметр может содержать флаги нескольких источников. При ошибке сверьте параметры и версию прошивки в QGroundControl. Эти проверки описывают ожидания утилиты CloverOS. Не заменяйте целиком маску включённых датчиков по одной строке отчёта.</p>
+
+<h2 id="vpe">Привязка карты в vpe_publisher</h2>
+
+<p>Узел <code>vpe_publisher</code> связывает координаты карты с локальной системой PX4. Он сравнивает соседние наблюдения и фиксирует привязку по последнему кадру согласованной серии. При слишком большом сдвиге, повороте или перерыве отсчёт начинается заново.</p>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Параметр</th><th>По умолчанию</th><th>Как работает</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>offset_init_samples</code></td><td>3</td><td>Число последовательных наблюдений. Значение 1 позволяет сразу принять первый кадр.</td></tr>
+    <tr><td><code>offset_init_max_jump</code></td><td>0,35 м</td><td>Допустимое смещение между соседними кадрами при привязке.</td></tr>
+    <tr><td><code>offset_init_max_yaw_jump</code></td><td>0,35 рад</td><td>Допустимое изменение курса, примерно 20°.</td></tr>
+    <tr><td><code>offset_init_max_gap</code></td><td>0,5 с</td><td>Допустимый интервал между наблюдениями при привязке.</td></tr>
+    <tr><td><code>offset_timeout</code></td><td>3,0 с</td><td>После более долгого перерыва узел подтверждает привязку заново.</td></tr>
+    <tr><td><code>max_pose_jump</code></td><td>0,5 м</td><td>Базовый допуск смещения после привязки. Ноль отключает фильтр скачков.</td></tr>
+    <tr><td><code>max_jump_speed</code></td><td>5,0 м/с</td><td>Допуск растёт с интервалом от последней принятой позиции.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>Например, за 0,1 с допускается <code>0.5 + 5.0 × 0.1 = 1.0</code> м. Наблюдение со сдвигом больше метра узел отбросит. Это проверка измерений. Скорость полёта задаётся отдельно.</p>
+
+<h2 id="autocalib">Автокалибровка гироскопа и горизонта</h2>
+
+<p>Служба <code>clover-autocalib.service</code> запускается на паузе. На вкладке «Калибровка» можно запустить разовую проверку даже на паузе или возобновить расписание. Поставьте дрон ровно и оставьте неподвижным. PX4 должен быть подключён, в состоянии <code>STANDBY</code>, с выключенными моторами.</p>
+
+<p>Настройки хранятся отдельно в <code>/etc/clover/autocalib.yaml</code>. Ниже приведены основные поля файла.</p>
+
+<div class="code-block"><div class="code-head"><span>yaml</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>autocalib_node:
+  ros__parameters:
+    start_paused: true
+    startup_delay_sec: 30.0
+    interval_sec: 120.0
+    state_timeout_sec: 5.0
+    range_topic: "/rangefinder/range"
+    require_ground_rangefinder: true
+    range_timeout_sec: 2.0
+    max_ground_range_m: 0.25
+    max_periodic_ground_range_m: 0.08
+    max_range_delta_m: 0.04
+    timeout_sec: 45.0
+    command_id: 241
+    param1: 1.0
+    param5: 2.0</code></pre></div>
+
+<p>Если снять начальную паузу в файле, первая проверка состоится через 30 с после подключения PX4. Возобновление через панель при активной связи начинает новый отсчёт 120 с. При включённых моторах цикл пропускается. Ручной запуск обновляет интервал, сохраняя состояние паузы.</p>
+
+<p>Состояние PX4 должно быть свежим, с пределом 5 с. При ручном запуске нужен замер до 25 см давностью до 2 с, при автоматическом до 8 см давностью до 0,35 с. Для подтверждения неподвижности узел проверяет свежие данные дальномера и IMU в течение 2 с. На ручную предварительную проверку отведено 4 с. Изменение расстояния более чем на 4 см прерывает калибровку.</p>
+
+<p>Нужны сервисы <code>/led/set_effect</code> и <code>/mavros/cmd/command</code>. Лента быстро мигает оранжевым. PX4 получает две команды <code>MAV_CMD_PREFLIGHT_CALIBRATION</code> (241) по очереди. Сначала гироскоп (<code>param1=1.0</code>), затем горизонт (<code>param5=2.0</code>). Остальные параметры каждого запроса нулевые. Компас в эту процедуру не входит.</p>
+
+<p>На подтверждение каждого этапа после ответа отводится 45 с. Узел следит за состоянием PX4 и <code>/mavros/statustext/recv</code>. При успехе лента светится зелёным 1 с, при ошибке показывает красную вспышку с интервалом индикации 0,7 с. Затем возвращается прежний эффект или <code>fill</code> с RGB (0, 64, 0).</p>
+
+<p>Узел публикует JSON в <code>/autocalib/status</code> при изменениях и раз в секунду. Поле <code>state</code> показывает этап, <code>paused</code> указывает на паузу, <code>seconds_until_next</code> показывает время до следующей проверки. Ответ на <code>/autocalib/trigger</code> подтверждает приём запроса. Итог появится в <code>last_result</code>. Для паузы служит сервис <code>/autocalib/set_paused</code>. После правок отдельного файла на земле перезапустите <code>sudo systemctl restart clover-autocalib</code>.</p>
+
+<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>ros2 topic echo /autocalib/status --once
+journalctl -u clover-autocalib -b -n 30 --no-pager</code></pre></div>
 
         <nav class="docs-pager" aria-label="Навигация по страницам">
           <a class="pager-link prev" href="wifi.html"><small>← Назад</small><strong>Wi-Fi, панель и Clever Show</strong></a>

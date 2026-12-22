@@ -45,57 +45,53 @@
 
       <main class="docs-content">
         <h1>Автозапуск ПО (systemd и launch)</h1>
-        <p class="docs-lead">Управление системными службами CloverOS, ручной запуск стека в консоли и автозапуск собственного полётного скрипта.</p>
-        
-<p><strong>Простыми словами.</strong> Система сама запускает камеру, навигацию и панель при включении. За это отвечает <code>systemd</code>. Если нужно запускать свою программу при загрузке, создайте для неё отдельную службу и проверяйте её журнал.</p>
+<p class="docs-lead">Службы systemd запускают программы при включении Raspberry Pi и записывают вывод в журнал. Сначала проверьте собственный сценарий из терминала.</p>
 
-<h2>1. Системные службы CloverOS (<code>systemd</code>)</h2>
-<p>Полётный стек и сервисы панели управляются через <code>systemd</code>:</p>
+<h2>Какая служба за что отвечает</h2>
+
 <div class="table-wrap">
-  <table>
-    <thead><tr><th>Служба</th><th>Назначение</th></tr></thead>
-    <tbody>
-      <tr><td><code>clover.service</code></td><td>Основной ROS 2 launch (MAVROS 2, камера, Optical Flow, ArUco при включении, дальномер, <code>simple_offboard</code>)</td></tr>
-      <tr><td><code>clover-led.service</code></td><td>Драйвер светодиодной ленты WS281x (<code>led_node</code>)</td></tr>
-      <tr><td><code>clover-autocalib.service</code></td><td><a href="config.html#autocalib">Автокалибровка гироскопа и уровня горизонта PX4</a> на земле с проверкой VL53L1X</td></tr>
-      <tr><td><code>clover-web-backend.service</code></td><td>Бэкенд телеметрии и API веб-панели</td></tr>
-      <tr><td><code>clover-web.service</code></td><td>Веб-сервер <code>nginx</code> (порт 80)</td></tr>
-      <tr><td><code>clover-wifi.service</code></td><td>Менеджер Wi-Fi (клиент / точка доступа)</td></tr>
-      <tr><td><code>clover-show.service</code></td><td>Клиент шоу дронов (по умолчанию выключен)</td></tr>
-    </tbody>
-  </table>
+<table>
+  <thead>
+    <tr><th>Служба</th><th>Назначение</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>clover</code></td><td>Запускает <code>clover_bringup/clover.launch.py</code>, MAVROS, полётный узел и выбранные модули.</td></tr>
+    <tr><td><code>clover-led</code></td><td>Драйвер WS281x. Основной запуск использует <code>led_mode:=external</code>, отдельная служба запускает только ленту.</td></tr>
+    <tr><td><code>clover-autocalib</code></td><td><a href="config.html#autocalib">Гироскоп и горизонт</a>. Расписание изначально на паузе.</td></tr>
+    <tr><td><code>clover-wifi</code></td><td>Настройка сети при загрузке.</td></tr>
+    <tr><td><code>clover-web</code></td><td>nginx для панели и документации.</td></tr>
+    <tr><td><code>clover-web-backend</code></td><td>Обмен между ROS 2 и панелью.</td></tr>
+    <tr><td><code>clover-ttyd</code></td><td>Терминал в браузере.</td></tr>
+    <tr><td><code>pigpiod</code></td><td>Локальное управление GPIO.</td></tr>
+    <tr><td><code>clover-show</code></td><td>Опциональный <a href="wifi.html#show">клиент шоу</a>, выключен по умолчанию.</td></tr>
+  </tbody>
+</table>
 </div>
 
-<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div><pre><code># Перезапуск основного стека (например, после правки ~/clover.yaml)
-sudo systemctl restart clover
+<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>systemctl status clover --no-pager
+journalctl -u clover -b -n 50 --no-pager</code></pre></div>
 
-# Просмотр логов в реальном времени
-journalctl -u clover -f
+<h2 id="service">Отдельная служба для телеметрии</h2>
 
-# Остановка и ручной запуск в текущей консоли для отладки
-sudo systemctl stop clover
-source /opt/ros/jazzy/setup.bash
-source ~/clover_ws/install/setup.bash
-ros2 launch clover_bringup clover.launch.py led_mode:=external
+<div class="callout warn"><strong>Для автозапуска выберите чтение данных</strong>
+После подачи питания рядом с дроном могут находиться люди. Не ставьте на автозапуск сценарий с включением моторов. Состояние <code>active</code> у службы ещё не гарантирует готовность датчиков.</div>
 
-# Отключить автозапуск при загрузке (если требуется)
-sudo systemctl disable clover</code></pre></div>
+<p>Пример запускает готовую программу <code>~/examples/telemetry.py</code>. Она периодически выводит режим, координаты и напряжение. Запустите её вручную, проверьте показания и остановите клавишами Ctrl+C. Затем откройте новый файл службы.</p>
 
-<h2>2. Автозапуск собственного Python-скрипта (рекомендуемый способ — отдельный <code>systemd</code>-юнит)</h2>
-<p>Отдельной службе можно задать порядок запуска после <code>clover.service</code> и смотреть её журнал. Порядок запуска сам по себе не гарантирует готовность камеры, PX4 и локальной позиции: проверяйте их в своей программе. Сначала испытайте автозапуск на сценарии без вооружения, например на чтении телеметрии.</p>
+<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>python3 ~/examples/telemetry.py</code></pre></div>
 
-<ol>
-  <li>Убедитесь, что в первой строке вашего скрипта (например, <code>/home/clover/my_mission.py</code>) есть shebang <code>#!/usr/bin/env python3</code>, и выдайте права на выполнение:</li>
-</ol>
-<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div><pre><code>chmod +x /home/clover/my_mission.py</code></pre></div>
+<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>sudo nano /etc/systemd/system/my-telemetry.service</code></pre></div>
 
-<ol start="2">
-  <li>Создайте файл <code>/etc/systemd/system/my-mission.service</code>:</li>
-</ol>
-<div class="code-block"><div class="code-head"><span>ini</span><button class="code-copy" type="button">Копировать</button></div><pre><code>[Unit]
-Description=My Clover ROS 2 Mission
+<p>Служба запускается от пользователя <code>clover</code>. Она явно подключает ROS 2, установленное рабочее пространство и те же настройки CycloneDDS, что и основная система. При ошибке программа попробует запуститься снова через 5 с.</p>
+
+<div class="code-block"><div class="code-head"><span>ini</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>[Unit]
+Description=Clover telemetry monitor
 After=clover.service
-Wants=clover.service
+Requires=clover.service
 
 [Service]
 Type=simple
@@ -104,35 +100,44 @@ WorkingDirectory=/home/clover
 Environment=ROS_DOMAIN_ID=0
 Environment=RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 Environment=CYCLONEDDS_URI=file:///home/clover/clover_ws/install/clover_bringup/share/clover_bringup/config/cyclonedds.xml
-ExecStart=/usr/bin/bash -lc &#x27;source /opt/ros/jazzy/setup.bash &amp;&amp; source /home/clover/clover_ws/install/setup.bash &amp;&amp; exec python3 /home/clover/my_mission.py&#x27;
+ExecStart=/bin/bash -c 'source /opt/ros/jazzy/setup.bash &amp;&amp; source /home/clover/clover_ws/install/setup.bash &amp;&amp; exec python3 -u /home/clover/examples/telemetry.py'
 Restart=on-failure
-RestartSec=3
+RestartSec=5
+KillSignal=SIGINT
 
 [Install]
 WantedBy=multi-user.target</code></pre></div>
 
-<ol start="3">
-  <li>Включите и запустите службу:</li>
-</ol>
-<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div><pre><code>sudo systemctl daemon-reload
-sudo systemctl enable --now my-mission.service
-journalctl -u my-mission.service -f</code></pre></div>
+<p>Сохраните файл, перечитайте настройки, включите службу и проверьте журнал. Ключ <code>-u</code> у Python отключает буферизацию вывода.</p>
 
-<h2>3. Свой launch-файл для узла</h2>
-<p>Если вы оформили свой код как ROS 2 пакет в <code>~/clover_ws/src/</code> и собрали его через <code>colcon build</code>, вы также можете создать стандартный launch-файл для своего узла. Сохраните пример как <code>my_node.launch.py</code>, установите его в каталог <code>share/my_package/launch/</code> при сборке пакета и запустите <code>ros2 launch my_package my_node.launch.py</code>.</p>
-<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div><pre><code>from launch import LaunchDescription
+<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>sudo systemctl daemon-reload
+sudo systemctl enable --now my-telemetry
+journalctl -u my-telemetry -f</code></pre></div>
+
+<p>Ctrl+C завершит просмотр журнала. Чтобы остановить саму службу и отключить последующие запуски, выполните отдельную команду.</p>
+
+<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>sudo systemctl disable --now my-telemetry</code></pre></div>
+
+<h2 id="launch">Запуск через launch</h2>
+
+<p>Launch-файл описывает, какие узлы ROS 2 нужно запустить вместе. Для примера сохраните код в <code>~/check.launch.py</code>. Он запускает однократную диагностику рядом с уже работающим <code>clover</code>. Второй экземпляр штатного запуска поднимать не нужно.</p>
+
+<div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>from launch import LaunchDescription
 from launch_ros.actions import Node
 
+def generate_launch_description():
+    check = Node(
+        package='clover_peripherals',  # Пакет с диагностикой
+        executable='selfcheck',       # Программа для проверки
+        output='screen',              # Результат в терминале
+    )
+    return LaunchDescription([check])  # Список действий при запуске</code></pre></div>
 
-def generate_launch_description() -&gt; LaunchDescription:
-    return LaunchDescription([
-        Node(
-            package=&quot;my_package&quot;,
-            executable=&quot;my_node&quot;,
-            name=&quot;my_node&quot;,
-            output=&quot;screen&quot;,
-        ),
-    ])</code></pre></div>
+<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>ros2 launch ~/check.launch.py</code></pre></div>
 
         <nav class="docs-pager" aria-label="Навигация по страницам">
           <a class="pager-link prev" href="rviz.html"><small>← Назад</small><strong>Визуализация: панель, RViz2 и rqt</strong></a>

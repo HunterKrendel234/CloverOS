@@ -45,63 +45,90 @@
 
       <main class="docs-content">
         <h1>MAVROS 2</h1>
-        <p class="docs-lead">Низкоуровневое взаимодействие с полётным контроллером PX4 через пакет MAVROS 2: плагины, сервисы, топики и raw-команды.</p>
-        
-<p><strong>Простыми словами.</strong> MAVROS передаёт сообщения между Raspberry Pi и полётным контроллером PX4. Так в панель попадают заряд батареи и режим полёта, а в PX4 — команды и координаты по ArUco. Для своего первого полётного сценария используйте <a href="programming.html#first-flight">CloverClient</a>.</p>
+<p class="docs-lead">MAVROS передаёт команды и показания между ROS 2 на Raspberry Pi и полётным контроллером PX4. Сообщения между ними идут по протоколу MAVLink.</p>
 
-<h2>1. Конфигурация MAVROS 2 в CloverOS</h2>
-<ul>
-  <li>В <code>~/clover.yaml</code>, секция <code>mavros</code>, <code>fcu_conn: auto</code> выбирает подключённый USB-контроллер при наличии, иначе использует UART0 (<code>/dev/ttyAMA0</code>, 921600 бод). Значения <code>usb</code> и <code>uart</code> задают способ подключения явно. Непустой <code>fcu_url</code> имеет приоритет.</li>
-  <li>Список активных плагинов (<code>plugin_allowlist</code>) находится в <code>~/clover_ws/install/clover_bringup/share/clover_bringup/config/mavros_plugins.yaml</code> (лишние плагины отключены для экономии RAM и CPU Raspberry Pi 4B).</li>
-  <li>Внутренняя маршрутизация MAVLink идёт через <code>mavros_router</code> и пространство имён <code>/uas1</code> (топики <code>/uas1/mavlink_sink</code> и <code>/uas1/mavlink_source</code>).</li>
-</ul>
+<h2 id="connection">Есть ли связь с контроллером</h2>
 
-<h2>2. Основные сервисы MAVROS 2</h2>
+<p>Откройте «Калибровку» или запросите <code>/mavros/state</code>. На столе ожидайте <code>connected: true</code> и <code>armed: false</code>. В «Топиках» снимите флажок «Скрыть MAVLink топики».</p>
+
+<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>ros2 topic echo /mavros/state --once --qos-reliability best_effort
+ros2 topic list -t | grep /mavros/</code></pre></div>
+
+<p>В <code>~/clover.yaml</code> связь включает <code>features.mavros: true</code>. Параметры подключения находятся в отдельном разделе.</p>
+
+<div class="code-block"><div class="code-head"><span>yaml</span><button class="code-copy" type="button">Копировать</button></div>
+<pre><code>mavros:
+  fcu_conn: auto
+  fcu_url: ""
+  fcu_baud: 921600
+  gcs_bridge: tcp
+  tgt_system: "1"
+  tgt_component: "1"</code></pre></div>
+
+<p>При <code>auto</code> запуск сначала ищет <code>/dev/ttyACM0</code>, затем <code>/dev/ttyUSB0</code>, затем выбирает UART <code>/dev/ttyAMA0</code>. Для фиксированного подключения задайте <code>usb</code> или <code>uart</code>. Явный адрес в <code>fcu_url</code> имеет приоритет. Сверьте скорость 921600 бод с настройкой соответствующего порта PX4.</p>
+
+<h2 id="gcs">QGroundControl по Wi-Fi</h2>
+
+<p>Наземная станция (GCS) позволяет посмотреть состояние PX4 с компьютера. В штатном режиме <code>gcs_bridge: tcp</code> MAVROS слушает TCP-порт 5760. В QGroundControl добавьте соединение TCP, укажите адрес дрона <code>192.168.11.1</code> в режиме раздачи и порт <code>5760</code>. В сети роутера подставьте адрес клиента.</p>
+
 <div class="table-wrap">
-  <table>
-    <thead><tr><th>Сервис</th><th>Тип</th><th>Назначение</th></tr></thead>
-    <tbody>
-      <tr><td><code>/mavros/set_mode</code></td><td><code>mavros_msgs/srv/SetMode</code></td><td>Сменить полётный режим PX4 (<code>OFFBOARD</code>, <code>POSCTL</code>, <code>STABILIZED</code>, <code>AUTO.LAND</code>)</td></tr>
-      <tr><td><code>/mavros/cmd/arming</code></td><td><code>mavros_msgs/srv/CommandBool</code></td><td>Включить (<code>True</code>) или выключить (<code>False</code>) моторы</td></tr>
-      <tr><td><code>/mavros/cmd/command</code></td><td><code>mavros_msgs/srv/CommandLong</code></td><td>Отправить произвольную команду MAV_CMD (калибровка, Kill Switch и т. д.)</td></tr>
-      <tr><td><code>/mavros/param/get_parameters</code></td><td><code>rcl_interfaces/srv/GetParameters</code></td><td>Прочитать параметры PX4</td></tr>
-      <tr><td><code>/mavros/param/set</code></td><td><code>mavros_msgs/srv/ParamSetV2</code></td><td>Изменить параметр PX4</td></tr>
-    </tbody>
-  </table>
+<table>
+  <thead>
+    <tr><th>Значение gcs_bridge</th><th>Как работает</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>tcp</code></td><td>Ожидает входящее TCP-соединение на 5760.</td></tr>
+    <tr><td><code>udp-pb</code></td><td>Постоянная UDP-рассылка на 14550, локальный порт 14555.</td></tr>
+    <tr><td><code>udp-b</code></td><td>Широковещательная отправка до первого ответа, порты 14555 и 14550.</td></tr>
+    <tr><td><code>udp</code></td><td>Локальный UDP-порт 14550 без заданного удалённого адреса.</td></tr>
+    <tr><td><code>false</code></td><td>Выключает мост при отсутствии явного <code>gcs_url</code>.</td></tr>
+  </tbody>
+</table>
 </div>
 
-<h2>3. Основные публикуемые топики (телеметрия, QoS <code>sensor_data</code>)</h2>
+<p>Если указан <code>gcs_url</code>, запуск использует его вместо <code>gcs_bridge</code>. Применяйте изменения <a href="config.html#yaml">на земле</a>. Подключение наземной станции не требует изменения настроек CycloneDDS.</p>
+
+<h2>Где искать данные</h2>
+
 <div class="table-wrap">
-  <table>
-    <thead><tr><th>Топик</th><th>Тип</th><th>Описание</th></tr></thead>
-    <tbody>
-      <tr><td><code>/mavros/state</code></td><td><code>mavros_msgs/msg/State</code></td><td>Подключение FCU, статус <code>armed</code>, режим <code>mode</code>, <code>system_status</code></td></tr>
-      <tr><td><code>/mavros/local_position/pose</code></td><td><code>geometry_msgs/msg/PoseStamped</code></td><td>Локальная позиция и ориентация коптера в ENU (<code>map</code>)</td></tr>
-      <tr><td><code>/mavros/local_position/velocity_local</code></td><td><code>geometry_msgs/msg/TwistStamped</code></td><td>Линейная и угловая скорость в локальных координатах</td></tr>
-      <tr><td><code>/mavros/battery</code></td><td><code>sensor_msgs/msg/BatteryState</code></td><td>Напряжение, заряд и напряжения по банкам</td></tr>
-      <tr><td><code>/mavros/imu/data</code></td><td><code>sensor_msgs/msg/Imu</code></td><td>Ориентация, угловые скорости и ускорения IMU</td></tr>
-      <tr><td><code>/mavros/rc/in</code></td><td><code>mavros_msgs/msg/RCIn</code></td><td>Значения каналов пульта радиоуправления (мкс)</td></tr>
-      <tr><td><code>/mavros/global_position/global</code></td><td><code>sensor_msgs/msg/NavSatFix</code></td><td>Координаты GPS (широта, долгота, высота WGS-84)</td></tr>
-      <tr><td><code>/mavros/global_position/rel_alt</code></td><td><code>std_msgs/msg/Float64</code></td><td>Относительная высота от точки взлёта</td></tr>
-      <tr><td><code>/mavros/statustext/recv</code></td><td><code>mavros_msgs/msg/StatusText</code></td><td>Текстовые сообщения и ошибки от PX4</td></tr>
-    </tbody>
-  </table>
+<table>
+  <thead>
+    <tr><th>Топик</th><th>Что в нём</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>/mavros/state</code></td><td>Связь, режим, состояние моторов.</td></tr>
+    <tr><td><code>/mavros/battery</code></td><td>Напряжение батареи, ячеек и доступная оценка заряда.</td></tr>
+    <tr><td><code>/mavros/imu/data</code></td><td>Ориентация, угловая скорость и ускорение.</td></tr>
+    <tr><td><code>/mavros/local_position/pose</code></td><td>Локальное положение и ориентация.</td></tr>
+    <tr><td><code>/mavros/local_position/velocity_body</code></td><td>Скорости в системе корпуса.</td></tr>
+    <tr><td><code>/mavros/global_position/global</code></td><td>Глобальные координаты.</td></tr>
+    <tr><td><code>/mavros/rc/in</code></td><td>Значения каналов пульта.</td></tr>
+    <tr><td><code>/mavros/statustext/recv</code></td><td>Сообщения PX4, например причина отказа во взлёте.</td></tr>
+    <tr><td><code>/mavros/vision_pose/pose</code></td><td>Оценка положения от <a href="aruco.html#vpe">ArUco VPE</a> для PX4.</td></tr>
+    <tr><td><code>/mavros/px4flow/raw/send</code></td><td>Поток <a href="optical_flow.html">Optical Flow</a> в PX4.</td></tr>
+  </tbody>
+</table>
 </div>
 
-<h2>4. Топики для отправки команд управления (setpoints)</h2>
-<ul>
-  <li><code>/mavros/setpoint_position/local</code> (<code>PoseStamped</code>) — целевая позиция и рысканье в ENU.</li>
-  <li><code>/mavros/setpoint_velocity/cmd_vel</code> (<code>TwistStamped</code>) — целевая линейная скорость.</li>
-  <li><code>/mavros/setpoint_attitude/attitude</code> (<code>PoseStamped</code>) и <code>/mavros/setpoint_attitude/thrust</code> (<code>mavros_msgs/msg/Thrust</code>) — ориентация и газ.</li>
-  <li><code>/mavros/setpoint_raw/local</code> (<code>PositionTarget</code>) — пакет <code>SET_POSITION_TARGET_LOCAL_NED</code> с битовой маской <code>type_mask</code>.</li>
-  <li><code>/mavros/setpoint_raw/attitude</code> (<code>AttitudeTarget</code>) — пакет <code>SET_ATTITUDE_TARGET</code> (углы/угловые скорости + тяга).</li>
-  <li><code>/mavros/vision_pose/pose</code> (<code>PoseStamped</code>) — внешняя оценка позиции и курса (VPE) по карте ArUco. Публикация начинается после <a href="aruco.html#enable-aruco">включения ArUco и VPE</a>. Слияние данных задаётся <a href="aruco.html#first-hover">параметрами EKF2 в PX4</a>.</li>
-  <li><code>/mavros/px4flow/raw/send</code> (<code>OpticalFlowRad</code>) — данные оптического потока в PX4.</li>
-</ul>
+<h2>Сервисы и команды</h2>
 
-<h2>5. Проверка статуса FCU и смена режима из терминала</h2>
-<div class="code-block"><div class="code-head"><span>bash</span><button class="code-copy" type="button">Копировать</button></div><pre><code>ros2 topic echo /mavros/state --qos-reliability best_effort
-ros2 service call /mavros/set_mode mavros_msgs/srv/SetMode &quot;{custom_mode: &#x27;AUTO.LAND&#x27;}&quot; </code></pre></div>
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Сервис</th><th>Тип</th><th>Назначение</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>/mavros/set_mode</code></td><td><code>mavros_msgs/srv/SetMode</code></td><td>Запрос режима.</td></tr>
+    <tr><td><code>/mavros/cmd/arming</code></td><td><code>mavros_msgs/srv/CommandBool</code></td><td>Управление разрешением работы моторов.</td></tr>
+    <tr><td><code>/mavros/cmd/command</code></td><td><code>mavros_msgs/srv/CommandLong</code></td><td>Команда PX4, в том числе <a href="config.html#autocalib">калибровка</a>.</td></tr>
+    <tr><td><code>/mavros/param/get_parameters</code></td><td><code>rcl_interfaces/srv/GetParameters</code></td><td>Чтение параметров PX4.</td></tr>
+    <tr><td><code>/mavros/param/set</code></td><td><code>mavros_msgs/srv/ParamSetV2</code></td><td>Изменение параметра PX4.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p><code>simple_offboard</code> передаёт задания через <code>/mavros/setpoint_position/local</code>, <code>/mavros/setpoint_raw/local</code>, <code>/mavros/setpoint_attitude/attitude</code>, <code>/mavros/setpoint_attitude/thrust</code> и <code>/mavros/setpoint_raw/attitude</code> в зависимости от режима. Не отправляйте в эти топики конкурирующие команды. Для полёта начните с <a href="programming.html">CloverClient</a>. Для диагностики есть <a href="snippets.html#mavlink">пример чтения MAVLink</a>.</p>
 
         <nav class="docs-pager" aria-label="Навигация по страницам">
           <a class="pager-link prev" href="ros.html"><small>← Назад</small><strong>Основы ROS 2 Jazzy</strong></a>

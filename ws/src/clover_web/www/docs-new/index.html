@@ -45,49 +45,50 @@
 
       <main class="docs-content">
         <h1>Обзор CloverOS</h1>
-        <p class="docs-lead">Руководство по настройке и программированию Clover 4 на Ubuntu Server 24.04 LTS, ROS 2 Jazzy и Python 3.12.</p>
-        
-<p><strong>Простыми словами.</strong> Включите дрон, подключитесь к его Wi-Fi и откройте панель в браузере. В панели видно, что показывает камера, подключён ли полётный контроллер PX4 и откуда дрон получает координаты.</p>
-<p>ArUco по умолчанию отключён в <code>~/clover.yaml</code>. Это экономит ресурсы Raspberry Pi и оставляет Optical Flow активным. Для полёта по меткам <a href="aruco.html#enable-aruco">включите четыре параметра ArUco</a> и перезапустите <code>clover</code>.</p>
+<p class="docs-lead">Руководство для Clover 4 с Raspberry Pi 4B, Ubuntu Server 24.04 LTS, ROS 2 Jazzy и Python 3.12. Все примеры рассчитаны на запуск на дроне, если явно не указан другой компьютер.</p>
 
-<h2>С чего начать</h2>
+<h2>Первый запуск</h2>
+
 <ol>
-  <li><a href="image.html">Запишите образ на microSD</a> и <a href="wifi.html">подключитесь к дрону по Wi-Fi</a>.</li>
-  <li><a href="config.html#selfcheck">Проверьте датчики в панели и через selfcheck</a>.</li>
-  <li>Проверьте ручное висение в Position (POSCTL) с <a href="optical_flow.html">Optical Flow</a> или <a href="aruco.html#first-hover">после настройки карты ArUco</a>.</li>
-  <li><a href="programming.html#first-flight">Запустите первый сценарий взлёта и посадки на Python</a>.</li>
+  <li><a href="image.html">Запишите образ на microSD</a>. Для проверки на столе снимите винты при отключённом питании.</li>
+  <li><a href="wifi.html">Подключитесь по Wi-Fi</a> к сети <code>clover-XXXX</code>. Откройте <code>http://192.168.11.1/</code>. Интернет для работы с панелью не нужен.</li>
+  <li>На вкладке «Обзор» проверьте картинку и расстояние до пола. В «Калибровке» убедитесь, что PX4 подключён и показывает <code>DISARMED</code>. Запустите <a href="config.html#selfcheck">selfcheck</a>.</li>
+  <li>Выберите <a href="optical_flow.html">Optical Flow</a> для пола с рисунком или <a href="aruco.html#enable-aruco">настройте карту ArUco</a>. Проверьте ручное зависание в режиме Position.</li>
+  <li>Начните с <a href="programming.html">телеметрии на Python</a>, затем попробуйте <a href="programming.html#first-flight">взлёт и посадку</a>.</li>
 </ol>
 
-<div class="callout note">
-  <strong>Инструкции по сборке рамы, пайке и настройке PX4</strong>
-  Полный оригинальный GitBook Clover v0.25 со всеми схемами и фотографиями сохранён офлайн и доступен по ссылке <a href="/docs/ru/">Оригинал v0.25 (RU)</a>.
-</div>
+<div class="callout note"><strong>Сборка рамы, пайка и настройка PX4</strong>
+На дроне доступно офлайн-руководство со схемами и фотографиями из <a href="/docs/ru/">оригинала Clover v0.25</a>. Примеры программ для ROS 2 собраны здесь.</div>
 
-<h2>Основные разделы</h2>
+<h2>Что хотите сделать</h2>
+
 <div class="card-grid">
-  <a class="nav-card" href="image.html"><strong>Установка и Wi-Fi</strong><span>Где скачать релиз, прошивка microSD, clover-wifi.ini, веб-панель и Clever Show.</span></a>
-  <a class="nav-card" href="camera_setup.html"><strong>Камера, ArUco и Optical Flow</strong><span>Фокус камеры, раскладка меток и первое висение над картой ArUco.</span></a>
-  <a class="nav-card" href="simple_offboard.html"><strong>Автономный полёт и TF2</strong><span>Первый полёт с CloverClient, системы координат и справочник сервисов.</span></a>
-  <a class="nav-card" href="camera.html"><strong>OpenCV, периферия и MAVROS 2</strong><span>Распознавание цвета и QR, VL53L1X, HC-SR04, LED, GPIO/серво, RViz2 и автозапуск.</span></a>
+
+  <a class="nav-card" href="config.html"><strong>Проверить настройки</strong><span>Модули в clover.yaml, диагностика и автокалибровка.</span></a>
+
+  <a class="nav-card" href="simple_offboard.html"><strong>Выбрать команду</strong><span>Все методы CloverClient, параметры, единицы и ответы.</span></a>
+
+  <a class="nav-card" href="camera.html"><strong>Получить снимок</strong><span>Фото с камеры, поиск цвета и чтение QR-кода.</span></a>
+
+  <a class="nav-card" href="snippets.html"><strong>Попробовать примеры</strong><span>Маршруты, телеметрия и подписки на сообщения.</span></a>
+
 </div>
 
-<h2>Главные отличия от Clover v0.25 (ROS 1)</h2>
+<h2>Если вы работали с Clover v0.25</h2>
+
 <div class="table-wrap">
-  <table>
-    <thead>
-      <tr><th>Компонент</th><th>Оригинал v0.25 (ROS 1)</th><th>CloverOS (ROS 2 Jazzy)</th></tr>
-    </thead>
-    <tbody>
-      <tr><td>ОС и ROS</td><td>Raspbian / Ubuntu 20.04, ROS Noetic, Python 3.8</td><td>Ubuntu Server 24.04 LTS arm64, ROS 2 Jazzy, Python 3.12</td></tr>
-      <tr><td>Логин / пароль SSH</td><td><code>pi</code> / <code>raspberry</code></td><td><code>clover</code> / <code>clover</code></td></tr>
-      <tr><td>Воркспейс</td><td><code>~/catkin_ws</code></td><td><code>~/clover_ws</code></td></tr>
-      <tr><td>Конфигурация запуска</td><td>Набор <code>*.launch</code> (XML)</td><td>Единый файл <code>~/clover.yaml</code></td></tr>
-      <tr><td>Карты ArUco</td><td><code>~/catkin_ws/src/clover/aruco_pose/map/</code></td><td><code>~/maps/</code> (плюс симлинк по старому пути)</td></tr>
-      <tr><td>Камера CSI</td><td><code>320×240</code></td><td>Захват <code>960×720</code> → <code>320×240@30 FPS</code> (CV) + <code>960×720@5 FPS</code> (HD)</td></tr>
-      <tr><td>GPIO и ШИМ</td><td><code>pigpiod</code> / <code>pigpio</code></td><td><code>lgpio</code> / <code>gpiozero</code> (современный стек Ubuntu 24.04)</td></tr>
-      <tr><td>Программирование</td><td><code>rospy</code> + <code>clover.srv</code></td><td>Нативный <code>rclpy</code> / <code>CloverClient</code> (старый <code>rospy</code> также работает через прослойку)</td></tr>
-    </tbody>
-  </table>
+<table>
+  <thead>
+    <tr><th>Задача</th><th>Где искать в CloverOS</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Войти на дрон</td><td>Пользователь <code>clover</code>, начальный пароль <code>clover</code>. Смените его командой <code>passwd</code>.</td></tr>
+    <tr><td>Изменить настройки</td><td><code>~/clover.yaml</code>, <a href="aruco.html">карты</a> в <code>~/maps/</code>, калибровка камеры в <code>~/camera_info/</code>.</td></tr>
+    <tr><td>Проверить старый скрипт</td><td>Рабочий каталог ROS 2 находится в <code>~/clover_ws</code>. Для Python есть <a href="programming.html#compat">совместимость с rospy</a>.</td></tr>
+    <tr><td>Проверить камеру</td><td><a href="camera_setup.html">Два потока</a> из одного захвата. Основной 320×240, HD 960×720.</td></tr>
+    <tr><td>Подключить периферию</td><td><a href="gpio.html">pigpio и pigpiod</a> для GPIO, <a href="leds.html">WS281x</a> для ленты, <a href="laser.html">VL53L1X</a> для высоты.</td></tr>
+  </tbody>
+</table>
 </div>
 
         <nav class="docs-pager" aria-label="Навигация по страницам">
