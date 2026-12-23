@@ -31,14 +31,14 @@ class CloverClient(Node):
 
     def __init__(self, node_name: str = "clover_client") -> None:
         super().__init__(node_name)
-        self._clients: dict[str, Any] = {}
+        self._service_clients: dict[str, Any] = {}
 
     def _call(self, service_name: str, service_type: Any, request: Any, timeout_sec: float = 5.0) -> Any:
         deadline = time.monotonic() + timeout_sec
-        client = self._clients.get(service_name)
+        client = self._service_clients.get(service_name)
         if client is None:
             client = self.create_client(service_type, service_name)
-            self._clients[service_name] = client
+            self._service_clients[service_name] = client
         while not client.service_is_ready():
             if not rclpy.ok():
                 raise ExternalShutdownException()
