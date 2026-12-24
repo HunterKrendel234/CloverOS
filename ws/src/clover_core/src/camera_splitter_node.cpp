@@ -70,7 +70,7 @@ public:
       throttled_image_topic + "/compressed", qos);
 
     images_.subscribe(this, input_image_topic, qos.get_rmw_qos_profile());
-    infos_.subscribe(this, input_camera_info_topic, rmw_qos_profile_sensor_data);
+    infos_.subscribe(this, input_camera_info_topic, qos.get_rmw_qos_profile());
     sync_.registerCallback([this](const Image::ConstSharedPtr & msg, const Info::ConstSharedPtr & info,
       const auto & ...) {
       try {

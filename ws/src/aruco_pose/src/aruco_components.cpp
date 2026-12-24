@@ -234,8 +234,8 @@ public:
       "/aruco_map/map", reliable_qos,
       [this](MarkerArray::ConstSharedPtr message) { receive_map(*message); });
     vis_pub_ = create_publisher<Visualization>("/aruco_detect/visualization", 1);
-    image_sub_.subscribe(this, image_topic_, rmw_qos_profile_sensor_data);
-    info_sub_.subscribe(this, camera_info_topic_, rmw_qos_profile_sensor_data);
+    image_sub_.subscribe(this, image_topic_, qos.get_rmw_qos_profile());
+    info_sub_.subscribe(this, camera_info_topic_, qos.get_rmw_qos_profile());
     sync_.registerCallback(std::bind(&ArucoDetectNode::detect, this,
       std::placeholders::_1, std::placeholders::_2));
     set_length_service_ = create_service<clover_msgs::srv::SetMarkers>(
@@ -376,6 +376,7 @@ private:
     }
     const bool publish_debug = debug_pub_->get_subscription_count() > 0;
     const bool estimate_pose = estimate_poses_ && info->k[0] > 0 && info->k[4] > 0;
+    const bool publish_visualization = estimate_pose && vis_pub_->get_subscription_count() > 0;
     try {
       const auto camera = camera_matrix(*info);
       const auto distortion = distortion_coefficients(*info);
@@ -391,8 +392,15 @@ private:
       auto output = std::make_unique<MarkerArray>();
       output->header = message->header;
       output->markers.reserve(ids.size());
+      // The composed map node needs only corners. Preserve poses for other marker consumers.
+      const auto intra = marker_pub_->get_intra_process_subscription_count();
+      const bool need_map_poses = publish_debug || publish_visualization ||
+        intra > 1 || marker_pub_->get_subscription_count() > intra;
+      const auto needs_pose = [&](int id) {
+          return estimate_pose && (need_map_poses || !map_ids_.contains(id));
+        };
       geometry_msgs::msg::TransformStamped vertical;
-      if (!known_vertical_.empty() && !ids.empty() && estimate_pose) {
+      if (!known_vertical_.empty() && std::any_of(ids.begin(), ids.end(), needs_pose)) {
         try {
           vertical = tf_buffer_.lookupTransform(message->header.frame_id, known_vertical_,
             rclcpp::Time(message->header.stamp), rclcpp::Duration::from_seconds(transform_timeout_.count()));
@@ -416,12 +424,12 @@ private:
           (map_lengths_.contains(id) ? map_lengths_.at(id) : length_);
         set_marker_corners(marker, corners[index]);
         cv::Vec3d rotation, translation;
-        if (estimate_pose) {
+        if (needs_pose(id)) {
           const float half = marker.length / 2.0F;
           const std::array<cv::Point3f, 4> square{{
             {-half, half, 0.0F}, {half, half, 0.0F}, {half, -half, 0.0F}, {-half, -half, 0.0F}}};
           if (!cv::solvePnP(square, corners[index], camera, distortion,
-              rotation, translation, false, cv::SOLVEPNP_ITERATIVE) ||
+              rotation, translation, false, cv::SOLVEPNP_IPPE_SQUARE) ||
             !std::isfinite(cv::norm(rotation)) || !std::isfinite(cv::norm(translation)) ||
             translation[2] <= 0.0)
           {
@@ -455,7 +463,7 @@ private:
       if (!transforms.empty()) {
         transform_broadcaster_->sendTransform(transforms);
       }
-      if (vis_pub_->get_subscription_count() > 0 && estimate_pose) {
+      if (publish_visualization) {
         vis_pub_->publish(visualize(*output, false));
       }
       marker_pub_->publish(std::move(output));
@@ -555,9 +563,9 @@ public:
     vis_pub_ = create_publisher<Visualization>("/aruco_map/visualization", rclcpp::QoS(1).transient_local());
     debug_pub_ = create_publisher<Image>("/aruco_map/debug", qos);
     const auto image_topic = declare_parameter<std::string>("image_topic", "/main_camera/image_raw");
-    images_.subscribe(this, image_topic, rmw_qos_profile_sensor_data);
-    infos_.subscribe(this, camera_info_topic_, rmw_qos_profile_sensor_data);
-    markers_sub_.subscribe(this, markers_topic_, rmw_qos_profile_sensor_data);
+    images_.subscribe(this, image_topic, qos.get_rmw_qos_profile());
+    infos_.subscribe(this, camera_info_topic_, qos.get_rmw_qos_profile());
+    markers_sub_.subscribe(this, markers_topic_, qos.get_rmw_qos_profile());
     sync_.registerCallback(std::bind(&ArucoMapNode::process, this,
       std::placeholders::_1, std::placeholders::_2, std::placeholders::_3));
     transform_broadcaster_ = std::make_shared<tf2_ros::TransformBroadcaster>(this);
@@ -947,7 +955,7 @@ private:
   message_filters::Subscriber<Image> images_;
   message_filters::Subscriber<Info> infos_;
   message_filters::Subscriber<MarkerArray> markers_sub_;
-  message_filters::TimeSynchronizer<Image, Info, MarkerArray> sync_{images_, infos_, markers_sub_, 10};
+  message_filters::TimeSynchronizer<Image, Info, MarkerArray> sync_{images_, infos_, markers_sub_, 3};
   rclcpp::Publisher<Visualization>::SharedPtr vis_pub_;
   rclcpp::Publisher<Image>::SharedPtr debug_pub_;
   rclcpp::Publisher<MarkerArray>::SharedPtr markers_pub_;
