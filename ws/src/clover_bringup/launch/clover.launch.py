@@ -4,9 +4,8 @@ from tempfile import NamedTemporaryFile
 import yaml
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, LogInfo, OpaqueFunction, RegisterEventHandler, SetEnvironmentVariable
+from launch.actions import DeclareLaunchArgument, LogInfo, OpaqueFunction, RegisterEventHandler, SetEnvironmentVariable
 from launch.event_handlers import OnShutdown
-from launch.launch_description_sources import AnyLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import ComposableNodeContainer, Node
 from launch_ros.descriptions import ComposableNode
@@ -152,21 +151,28 @@ def _launch_camera(context, *args, **kwargs):
     if features.get("mavros", True):
         mavros_config = config.get("mavros", {}) or {}
         config_dir = Path(get_package_share_directory("clover_bringup")) / "config"
-        mavros_launch = Path(get_package_share_directory("mavros")) / "launch" / "node.launch"
         config_file = _mavros_config_for_range_topic(config_dir / "mavros_px4.yaml", range_topic, actions)
-        mavros = IncludeLaunchDescription(
-            AnyLaunchDescriptionSource(str(mavros_launch)),
-            launch_arguments={
-                "pluginlists_yaml": str(config_dir / "mavros_plugins.yaml"),
-                "config_yaml": str(config_file),
-                "fcu_url": _resolve_fcu_url(mavros_config),
-                "gcs_url": _resolve_gcs_url(mavros_config),
-                "tgt_system": str(mavros_config.get("tgt_system", "1")),
-                "tgt_component": str(mavros_config.get("tgt_component", "1")),
-                "respawn_mavros": "true",
-            }.items(),
-        )
-        actions.append(mavros)
+        actions.append(Node(
+            package="mavros",
+            executable="mavros_node",
+            namespace="/mavros",
+            # 2.16 uses the UAS node's full name as the plugin namespace.
+            # Keep that node at /mavros while 2.17+ uses the process namespace.
+            ros_arguments=["-r", "mavros:__ns:=/"],
+            output="screen",
+            respawn=True,
+            parameters=[
+                {
+                    "fcu_url": _resolve_fcu_url(mavros_config),
+                    "gcs_url": _resolve_gcs_url(mavros_config),
+                    "tgt_system": int(mavros_config.get("tgt_system", 1)),
+                    "tgt_component": int(mavros_config.get("tgt_component", 1)),
+                    "fcu_protocol": "v2.0",
+                },
+                str(config_dir / "mavros_plugins.yaml"),
+                str(config_file),
+            ],
+        ))
 
     if features.get("web", True):
         actions.append(Node(

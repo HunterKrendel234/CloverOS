@@ -24,7 +24,7 @@ class LaunchTests(unittest.TestCase):
             return SimpleNamespace(args=args, **kwargs)
 
         launch_actions = SimpleNamespace(
-            DeclareLaunchArgument=capture, IncludeLaunchDescription=capture, RegisterEventHandler=capture,
+            DeclareLaunchArgument=capture, RegisterEventHandler=capture,
             LogInfo=capture, OpaqueFunction=capture, SetEnvironmentVariable=capture,
         )
         modules = {
@@ -33,7 +33,6 @@ class LaunchTests(unittest.TestCase):
             "launch": SimpleNamespace(LaunchDescription=capture),
             "launch.actions": launch_actions,
             "launch.event_handlers": SimpleNamespace(OnShutdown=capture),
-            "launch.launch_description_sources": SimpleNamespace(AnyLaunchDescriptionSource=capture),
             "launch.substitutions": SimpleNamespace(
                 LaunchConfiguration=lambda name: SimpleNamespace(perform=lambda context: context[name]),
             ),
@@ -55,19 +54,28 @@ class LaunchTests(unittest.TestCase):
             }), encoding="utf-8")
             return self.launch({"config_file": str(config), "led_mode": "inline"})
 
-    def mavros_arguments(self, settings):
+    def mavros_node(self, settings):
         return self.flight_actions(settings)[0]
 
     def test_shipped_config_defaults_to_tcp(self):
         shipped = yaml.safe_load((BRINGUP / "config/clover.yaml").read_text(encoding="utf-8"))
         self.assertEqual(shipped["mavros"]["gcs_bridge"], "tcp")
-        include = self.mavros_arguments(shipped["mavros"])
-        self.assertTrue(include.args[0].args[0].endswith("node.launch"))
-        self.assertEqual(dict(include.launch_arguments)["gcs_url"], "tcp-l://0.0.0.0:5760")
+        mavros = self.mavros_node(shipped["mavros"])
+        self.assertEqual(mavros.parameters[0]["gcs_url"], "tcp-l://0.0.0.0:5760")
 
-    def test_mavros_respawn_is_enabled(self):
-        include = self.mavros_arguments({})
-        self.assertEqual(dict(include.launch_arguments)["respawn_mavros"], "true")
+    def test_mavros_launch(self):
+        mavros = self.mavros_node({"tgt_system": "3", "tgt_component": "4"})
+        self.assertEqual((mavros.package, mavros.executable), ("mavros", "mavros_node"))
+        self.assertEqual(mavros.namespace, "/mavros")
+        self.assertEqual(mavros.ros_arguments, ["-r", "mavros:__ns:=/"])
+        self.assertTrue(mavros.respawn)
+        params, plugins, config = mavros.parameters
+        self.assertEqual((params["tgt_system"], params["tgt_component"]), (3, 4))
+        self.assertEqual(Path(plugins), BRINGUP / "config/mavros_plugins.yaml")
+        self.assertEqual(Path(config), BRINGUP / "config/mavros_px4.yaml")
+        parameters = yaml.safe_load(Path(config).read_text(encoding="utf-8"))
+        sensors = yaml.safe_load(parameters["/**/distance_sensor"]["ros__parameters"]["config"])
+        self.assertTrue(sensors["/rangefinder/range"]["subscriber"])
 
     def test_bridge_modes_and_explicit_override(self):
         for settings, expected in (
@@ -82,14 +90,14 @@ class LaunchTests(unittest.TestCase):
             ({"gcs_url": "udp://@:14600", "gcs_bridge": "tcp"}, "udp://@:14600"),
         ):
             with self.subTest(settings=settings):
-                include = self.mavros_arguments(settings)
-                self.assertEqual(dict(include.launch_arguments)["gcs_url"], expected)
+                mavros = self.mavros_node(settings)
+                self.assertEqual(mavros.parameters[0]["gcs_url"], expected)
 
     def test_custom_rangefinder_topic_is_configured_on_mavros_plugin_and_offboard(self):
         for override in (None, {"range_topic": "/other/range"}):
             with self.subTest(override=override):
                 cleanup, mavros, *_, offboard = self.flight_actions({}, "/custom/range", override)
-                path = Path(dict(mavros.launch_arguments)["config_yaml"])
+                path = Path(mavros.parameters[-1])
                 self.addCleanup(path.unlink, missing_ok=True)
                 parameters = yaml.safe_load(path.read_text(encoding="utf-8"))
                 sensors = yaml.safe_load(parameters["/**/distance_sensor"]["ros__parameters"]["config"])

@@ -56,9 +56,24 @@ def stop_component(child):
         child.wait()
 
 
+def check_mavros_services(node):
+    services = {
+        "/mavros/set_mode": "mavros_msgs/srv/SetMode",
+        "/mavros/cmd/arming": "mavros_msgs/srv/CommandBool",
+        "/mavros/param/get_parameters": "rcl_interfaces/srv/GetParameters",
+    }
+    spin_until(node, lambda: services.keys() <= dict(node.get_service_names_and_types()).keys(),
+               "Missing MAVROS mode, arming or parameter service")
+    discovered = dict(node.get_service_names_and_types())
+    for name, service_type in services.items():
+        assert discovered[name] == [service_type], (name, discovered[name])
+        for alias in (name.removeprefix("/mavros"), "/mavros" + name):
+            assert alias not in discovered, f"Unexpected MAVROS service at {alias}"
+
+
 def check_mavros_parameters(node):
     expected = {
-        "/mavros_node": {"gcs_url": "tcp-l://0.0.0.0:5760"},
+        "mavros_node": {"gcs_url": "tcp-l://0.0.0.0:5760"},
         "time": {"timesync_mode": "MAVLINK", "timesync_rate": 10.0, "system_time_rate": 1.0,
                  "convergence_window": 100, "max_rtt_sample": 10},
         "imu": {"frame_id": "base_link", "angular_velocity_stdev": 0.00034906585039886593},
@@ -67,8 +82,7 @@ def check_mavros_parameters(node):
         "setpoint_raw": {"thrust_scaling": 1.0},
     }
     for plugin, params in expected.items():
-        node_path = plugin if plugin.startswith("/") else f"/mavros/{plugin}"
-        client = node.create_client(GetParameters, f"{node_path}/get_parameters")
+        client = node.create_client(GetParameters, f"/mavros/{plugin}/get_parameters")
         try:
             assert client.wait_for_service(timeout_sec=5.0), plugin
             future = client.call_async(GetParameters.Request(names=list(params)))
@@ -598,10 +612,13 @@ def main():
             if args.mavros:
                 mavros_inputs = (*topics[1:], inactive, range_topic,
                                  "/mavros/setpoint_attitude/attitude")
-                while not all(node.count_subscribers(topic) for topic in mavros_inputs):
+                mavros_outputs = ("/mavros/state", "/mavros/local_position/pose")
+                while not (all(node.count_subscribers(topic) for topic in mavros_inputs)
+                           and all(node.count_publishers(topic) for topic in mavros_outputs)):
                     assert time.monotonic() < deadline, node.get_topic_names_and_types()
                     assert all(child.poll() is None for child in children), "ROS graph process exited"
                     rclpy.spin_once(node, timeout_sec=0.1)
+                check_mavros_services(node)
                 check_mavros_parameters(node)
                 check_mavros_flow(node, peer, reliable)
                 range_pub = node.create_publisher(Range, range_topic, qos_profile_sensor_data)
