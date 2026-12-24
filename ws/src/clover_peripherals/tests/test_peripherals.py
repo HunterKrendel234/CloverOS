@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 
 import rclpy
 from clover_msgs.msg import LedState
-from clover_msgs.srv import SetLEDEffect
+from clover_msgs.srv import GetTelemetry, SetLEDEffect
 from mavros_msgs.msg import RCIn, State, StatusText
 from mavros_msgs.srv import CommandLong
 from rclpy.impl.implementation_singleton import rclpy_implementation
@@ -23,6 +23,7 @@ from sensor_msgs.msg import BatteryState, Imu, Range
 from std_srvs.srv import SetBool, Trigger
 
 from clover_peripherals.autocalib_node import AutoCalibNode, GRAVITY_M_S2
+from clover_peripherals.clover_client import CloverClient
 from clover_peripherals.led_node import EFFECTS, LedNode
 from clover_peripherals.selfcheck import Selfcheck
 from clover_peripherals.vl53l1x_node import VL53L1XNode, _RangingMeasurement, _STApi
@@ -36,6 +37,60 @@ class PeripheralTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls) -> None:
         rclpy.shutdown()
+
+    def _landing_client(self):
+        client = CloverClient()
+        self.addCleanup(client.destroy_node)
+        client.land = Mock(return_value=Trigger.Response(success=True))
+        client.get_telemetry = Mock()
+        clock = self.enterContext(patch("clover_peripherals.clover_client.time"))
+        clock.monotonic.return_value = 0.0
+
+        def advance(seconds):
+            clock.monotonic.return_value += seconds
+
+        clock.sleep.side_effect = advance
+        return client
+
+    def test_land_wait_allows_initial_offboard_until_landing_and_disarm(self) -> None:
+        client = self._landing_client()
+        client.get_telemetry.side_effect = [
+            GetTelemetry.Response(connected=True, armed=True, mode="OFFBOARD"),
+            GetTelemetry.Response(connected=True, armed=True, mode="OFFBOARD"),
+            GetTelemetry.Response(connected=True, armed=True, mode="AUTO.LAND"),
+            GetTelemetry.Response(connected=True, armed=False, mode="POSCTL"),
+        ]
+        self.assertIs(client.land_wait(), client.land.return_value)
+        client.land.assert_called_once_with()
+        self.assertEqual(client.get_telemetry.call_count, 4)
+
+    def test_land_wait_rejects_unexpected_armed_modes(self) -> None:
+        client = self._landing_client()
+        for modes in (
+            ("POSCTL",), ("OFFBOARD", "STABILIZED"),
+            ("AUTO.LAND", "OFFBOARD"), ("AUTO.LAND", "POSCTL"),
+        ):
+            with self.subTest(modes=modes):
+                client.get_telemetry.side_effect = [
+                    GetTelemetry.Response(connected=True, armed=True, mode=mode) for mode in modes
+                ]
+                with self.assertRaisesRegex(RuntimeError, f"mode: {modes[-1]}"):
+                    client.land_wait()
+
+    def test_land_wait_times_out_if_offboard_persists(self) -> None:
+        client = self._landing_client()
+        client.get_telemetry.return_value = GetTelemetry.Response(connected=True, armed=True, mode="OFFBOARD")
+        with self.assertRaisesRegex(TimeoutError, "Timed out waiting for disarm"):
+            client.land_wait(timeout_sec=0.5)
+
+    def test_land_wait_rejects_disconnected_telemetry_before_disarm(self) -> None:
+        client = self._landing_client()
+        client.get_telemetry.side_effect = [
+            GetTelemetry.Response(connected=True, armed=True, mode="OFFBOARD"),
+            GetTelemetry.Response(connected=False, armed=False),
+        ]
+        with self.assertRaisesRegex(RuntimeError, "disconnected or stale"):
+            client.land_wait()
 
     def _calibration_node(self):
         clock = Mock()

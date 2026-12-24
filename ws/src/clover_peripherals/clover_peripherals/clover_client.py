@@ -239,10 +239,13 @@ class CloverClient(Node):
         res = self.land()
         if not res.success:
             raise RuntimeError(res.message or "land failed")
+        landing_seen = False
         for telem in self._wait_telemetry("map", timeout_sec, "Timed out waiting for disarm after land"):
             if not telem.armed:
                 return res
-            if telem.mode != "AUTO.LAND":
+            if telem.mode == "AUTO.LAND":
+                landing_seen = True
+            elif landing_seen or telem.mode != "OFFBOARD":
                 raise RuntimeError(f"Vehicle left AUTO.LAND while armed (mode: {telem.mode})")
 
     def release(self) -> Trigger.Response:
