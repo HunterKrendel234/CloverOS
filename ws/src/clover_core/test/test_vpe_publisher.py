@@ -122,7 +122,7 @@ class VpePublisherTest(unittest.TestCase):
         self.assertEqual(len(self.offsets), 1)
 
     def test_reset_gap_and_yaw_wrap(self):
-        self.start()
+        self.start(max_pose_jump=0.5, max_jump_speed=5.0)
         self.frame(0)
         self.frame(0.1)
         self.call(self.reset, Trigger.Request())
@@ -142,6 +142,20 @@ class VpePublisherTest(unittest.TestCase):
         self.frame(1.8, 9.0)
         # 1.25 m requires the full 0.2 s since the accepted pose, including the dropped frame.
         self.frame(1.9, 7.25, expected=(1.25, 0))
+
+    def test_yaw_jump_uses_last_accepted_pose_and_time(self):
+        self.start(offset_init_samples=1, max_pose_jump=0.0)
+        self.frame(0, yaw=3.1, expected=(0, 0), lock=True)
+        self.frame(0.03, yaw=-3.1, expected=(0, 0))  # Cross the wrap boundary.
+        self.frame(0.06, yaw=-2.55)  # 0.55 rad exceeds the 0.47 rad allowance.
+        # A 0.55 rad turn the other way fits only with the full 60 ms allowance.
+        self.frame(0.09, yaw=math.tau - 3.65, expected=(0, 0))
+
+    def test_position_filter_with_yaw_filter_disabled(self):
+        self.start(offset_init_samples=1, max_yaw_jump=0.0)
+        self.frame(0, expected=(0, 0), lock=True)
+        self.frame(0.03, x=0.45)  # Limit is 0.405 m.
+        self.frame(0.06, x=0.49, yaw=2.0, expected=(0.49, 0))
 
     def test_single_sample_compatibility(self):
         self.start(offset_init_samples=1, max_pose_jump=0.0)

@@ -43,8 +43,10 @@ public:
     offset_init_max_jump_ = declare_parameter<double>("offset_init_max_jump", 0.35);
     offset_init_max_yaw_jump_ = declare_parameter<double>("offset_init_max_yaw_jump", 0.35);
     offset_init_max_gap_ = declare_parameter<double>("offset_init_max_gap", 0.5);
-    max_pose_jump_ = declare_parameter<double>("max_pose_jump", 0.5);
-    max_jump_speed_ = declare_parameter<double>("max_jump_speed", 5.0);
+    max_pose_jump_ = declare_parameter<double>("max_pose_jump", 0.30);
+    max_jump_speed_ = declare_parameter<double>("max_jump_speed", 3.5);
+    max_yaw_jump_ = declare_parameter<double>("max_yaw_jump", 0.35);
+    max_yaw_rate_ = declare_parameter<double>("max_yaw_rate", 4.0);
     if (offset_init_samples_ < 1 ||
       !std::isfinite(offset_timeout) || offset_timeout <= 0.0 ||
       !std::isfinite(offset_init_max_jump_) || offset_init_max_jump_ <= 0.0 ||
@@ -55,9 +57,11 @@ public:
         "Offset timeout and initialization parameters must be finite and positive");
     }
     if (!std::isfinite(max_pose_jump_) || max_pose_jump_ < 0.0 ||
-      !std::isfinite(max_jump_speed_) || max_jump_speed_ < 0.0)
+      !std::isfinite(max_jump_speed_) || max_jump_speed_ < 0.0 ||
+      !std::isfinite(max_yaw_jump_) || max_yaw_jump_ < 0.0 ||
+      !std::isfinite(max_yaw_rate_) || max_yaw_rate_ < 0.0)
     {
-      throw std::invalid_argument("Pose jump and speed limits must be finite and nonnegative");
+      throw std::invalid_argument("Position and yaw jump limits must be finite and nonnegative");
     }
     offset_timeout_ = rclcpp::Duration::from_seconds(offset_timeout);
     const bool force_init = declare_parameter<bool>(
@@ -142,6 +146,12 @@ private:
       a.position.x - b.position.x, a.position.y - b.position.y, a.position.z - b.position.z);
   }
 
+  static double yaw_distance(const RawPose & a, const RawPose & b)
+  {
+    return std::abs(std::remainder(
+      tf2::getYaw(a.orientation) - tf2::getYaw(b.orientation), 2.0 * std::numbers::pi));
+  }
+
   void clear_pending()
   {
     pending_count_ = 0;
@@ -156,9 +166,7 @@ private:
     if (pending_stamp_) {
       const double gap = (stamp - *pending_stamp_).seconds();
       const double jump = distance(raw, pending_raw_pose_);
-      const double yaw_jump = std::abs(std::remainder(
-        tf2::getYaw(raw.orientation) - tf2::getYaw(pending_raw_pose_.orientation),
-        2.0 * std::numbers::pi));
+      const double yaw_jump = yaw_distance(raw, pending_raw_pose_);
       if (gap < 0.0 || gap > offset_init_max_gap_ || jump > offset_init_max_jump_ ||
         yaw_jump > offset_init_max_yaw_jump_)
       {
@@ -201,7 +209,7 @@ private:
 
   bool reject_jump(const RawPose & raw, const rclcpp::Time & stamp)
   {
-    if (!vpe_stamp_ || max_pose_jump_ == 0.0) {
+    if (!vpe_stamp_ || (max_pose_jump_ == 0.0 && max_yaw_jump_ == 0.0)) {
       return false;
     }
     const double dt = (stamp - *vpe_stamp_).seconds();
@@ -214,9 +222,16 @@ private:
     }
     const double jump = distance(raw, last_raw_pose_);
     const double limit = max_pose_jump_ + max_jump_speed_ * dt;
-    if (jump > limit) {
+    if (max_pose_jump_ > 0.0 && jump > limit) {
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
         "Dropping VPE jump of %.3f m in %.3f s (limit %.3f m)", jump, dt, limit);
+      return true;
+    }
+    const double yaw_jump = yaw_distance(raw, last_raw_pose_);
+    const double yaw_limit = max_yaw_jump_ + max_yaw_rate_ * dt;
+    if (max_yaw_jump_ > 0.0 && yaw_jump > yaw_limit) {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+        "Dropping VPE yaw jump of %.3f rad in %.3f s (limit %.3f rad)", yaw_jump, dt, yaw_limit);
       return true;
     }
     return false;
@@ -312,7 +327,7 @@ private:
   rclcpp::Duration offset_timeout_{0, 0};
   int64_t offset_init_samples_, pending_count_{0};
   double offset_init_max_jump_, offset_init_max_yaw_jump_, offset_init_max_gap_;
-  double max_pose_jump_, max_jump_speed_;
+  double max_pose_jump_, max_jump_speed_, max_yaw_jump_, max_yaw_rate_;
   std::optional<rclcpp::Time> pending_stamp_;
   RawPose pending_raw_pose_, last_raw_pose_;
   double timeout_, duration_;

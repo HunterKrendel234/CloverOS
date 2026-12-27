@@ -539,6 +539,14 @@ public:
     auto_flip_ = declare_parameter<bool>("auto_flip", false);
     put_markers_count_to_covariance_ = declare_parameter<bool>(
       "put_markers_count_to_covariance", false);
+    max_reprojection_error_ = declare_parameter<double>("max_reprojection_error", 4.0);
+    const int min_markers = declare_parameter<int>("min_markers", 1);
+    if (!std::isfinite(max_reprojection_error_) || max_reprojection_error_ < 0.0 ||
+      min_markers < 1)
+    {
+      throw std::invalid_argument("Expected max_reprojection_error >= 0 and min_markers >= 1");
+    }
+    min_markers_ = static_cast<size_t>(min_markers);
     dictionary_id_ = declare_parameter<int>("dictionary", 2);
     camera_info_topic_ = declare_parameter<std::string>(
       "camera_info_topic", "/main_camera/camera_info");
@@ -864,6 +872,108 @@ private:
     }
   }
 
+  struct BoardFit
+  {
+    cv::Vec3d rotation, translation;
+    cv::Scalar center;
+    double rms{0.0}, worst_marker_rms{0.0};
+  };
+
+  static double marker_error_sq(const cv::Mat & projected, const cv::Mat & observed, int start)
+  {
+    return cv::norm(projected.rowRange(start, start + 4),
+      observed.rowRange(start, start + 4), cv::NORM_L2SQR);
+  }
+
+  bool fit_board(const cv::Mat & object_points, const cv::Mat & image_points, BoardFit & fit) const
+  {
+    if (object_points.empty()) {
+      return false;
+    }
+    cv::Mat points;
+    if (!known_vertical_.empty()) {
+      // Recompute the centroid from the original map coordinates on every fit
+      // so tilt correction keeps the observed inliers fixed in the image.
+      fit.center = cv::mean(object_points);
+      cv::subtract(object_points, fit.center, points);
+    } else {
+      points = object_points;
+    }
+    if (!cv::solvePnP(points, image_points, camera_matrix_, distortion_,
+        fit.rotation, fit.translation, false, cv::SOLVEPNP_ITERATIVE) ||
+      !std::isfinite(cv::norm(fit.rotation)) || !std::isfinite(cv::norm(fit.translation)))
+    {
+      return false;
+    }
+    if (max_reprojection_error_ == 0.0) {
+      return true;
+    }
+
+    cv::Mat projected;
+    cv::projectPoints(points, fit.rotation, fit.translation, camera_matrix_, distortion_, projected);
+    double sum_sq = 0.0, worst_sq = 0.0;
+    for (int i = 0; i < projected.rows; i += 4) {
+      const double error_sq = marker_error_sq(projected, image_points, i);
+      sum_sq += error_sq;
+      worst_sq = std::max(worst_sq, error_sq);
+    }
+    fit.worst_marker_rms = std::sqrt(worst_sq / 4);
+    fit.rms = std::sqrt(sum_sq / points.total());
+    return std::isfinite(fit.rms);
+  }
+
+  bool retain_inlier_markers(cv::Mat & object_points, cv::Mat & image_points) const
+  {
+    cv::Vec3d rotation, translation;
+    std::vector<int> inliers;
+    if (!cv::solvePnPRansac(object_points, image_points, camera_matrix_, distortion_,
+        rotation, translation, false, 100, static_cast<float>(max_reprojection_error_),
+        0.99, inliers, cv::SOLVEPNP_AP3P))
+    {
+      return false;
+    }
+
+    // Seed the iterative fit only with markers whose four corners agree with RANSAC.
+    std::vector<int> counts(object_points.total() / 4);
+    for (const int index : inliers) {
+      ++counts[index / 4];
+    }
+    cv::Mat objects, pixels;
+    const auto keep_marker = [&](int start) {
+        objects.push_back(object_points.rowRange(start, start + 4));
+        pixels.push_back(image_points.rowRange(start, start + 4));
+      };
+    for (int i = 0; i < object_points.rows; i += 4) {
+      if (counts[i / 4] == 4) {
+        keep_marker(i);
+      }
+    }
+
+    // One noisy corner may miss the initial hypothesis. Score every original marker
+    // against the refined pose, using the same origin as the subset fit.
+    BoardFit refined;
+    if (!fit_board(objects, pixels, refined)) {
+      return false;
+    }
+    cv::Mat projected;
+    cv::projectPoints(object_points - refined.center, refined.rotation, refined.translation,
+      camera_matrix_, distortion_, projected);
+    objects.resize(0);
+    pixels.resize(0);
+    for (int i = 0; i < projected.rows; i += 4) {
+      const double rms = std::sqrt(marker_error_sq(projected, image_points, i) / 4);
+      if (rms <= max_reprojection_error_) {
+        keep_marker(i);
+      }
+    }
+    if (objects.total() / 4 < min_markers_) {
+      return false;
+    }
+    object_points = objects;
+    image_points = pixels;
+    return true;
+  }
+
   bool estimate(const MarkerArray & detected, const std::vector<std::vector<cv::Point2f>> & corners,
     const std::vector<int> & ids, cv::Vec3d & rotation, cv::Vec3d & translation)
   {
@@ -873,25 +983,27 @@ private:
 #else
     cv::aruco::getBoardObjectAndImagePoints(board_, corners, ids, object_points, image_points);
 #endif
-    if (object_points.empty()) {
+    const auto matched_markers = object_points.total() / 4;
+    BoardFit fit;
+    if (matched_markers < min_markers_ || !fit_board(object_points, image_points, fit)) {
       return false;
     }
-    const auto matched_markers = object_points.total() / 4;
-    const auto markers_stamp = rclcpp::Time(detected.header.stamp);
-    cv::Scalar center;
-    if (!known_vertical_.empty()) {
-      // Solve at the observed corners' centroid so the subsequent tilt correction
-      // keeps that point fixed in the image.
-      center = cv::mean(object_points);
-      cv::subtract(object_points, center, object_points);
+    if (max_reprojection_error_ > 0.0 && matched_markers >= 2 &&
+      fit.worst_marker_rms > max_reprojection_error_)
+    {
+      if (!retain_inlier_markers(object_points, image_points) ||
+        !fit_board(object_points, image_points, fit))
+      {
+        return false;
+      }
     }
-    if (!cv::solvePnP(object_points, image_points, camera_matrix_, distortion_,
-        rotation, translation, false, cv::SOLVEPNP_ITERATIVE) ||
-      !std::isfinite(cv::norm(rotation)) || !std::isfinite(cv::norm(translation)) ||
-      (!known_vertical_.empty() && translation[2] <= 0.0))
+    if (fit.rms > max_reprojection_error_ ||
+      (!known_vertical_.empty() && fit.translation[2] <= 0.0))
     {
       return false;
     }
+    rotation = fit.rotation;
+    const auto markers_stamp = rclcpp::Time(detected.header.stamp);
     geometry_msgs::msg::TransformStamped transform;
     transform.header = detected.header;
     transform.child_frame_id = frame_id_;
@@ -902,7 +1014,9 @@ private:
     }
     tf2::Quaternion camera_from_map;
     tf2::fromMsg(transform.transform.rotation, camera_from_map);
-    const auto camera_to_map_origin = tf2::Vector3(translation[0], translation[1], translation[2]) -
+    const auto & center = fit.center;
+    const auto & t = fit.translation;
+    const auto camera_to_map_origin = tf2::Vector3(t[0], t[1], t[2]) -
       tf2::quatRotate(camera_from_map, tf2::Vector3(center[0], center[1], center[2]));
     transform.transform.translation.x = camera_to_map_origin.x();
     transform.transform.translation.y = camera_to_map_origin.y();
@@ -922,7 +1036,7 @@ private:
       pose->pose.pose.position.z = transform.transform.translation.z;
       pose->pose.pose.orientation = transform.transform.rotation;
       if (put_markers_count_to_covariance_) {
-        pose->pose.covariance[0] = static_cast<double>(matched_markers);
+        pose->pose.covariance[0] = static_cast<double>(object_points.total() / 4);
       }
       pose_pub_->publish(std::move(pose));
     }
@@ -939,6 +1053,8 @@ private:
   std::string camera_info_topic_, markers_topic_;
   int dictionary_id_{2};
   bool flip_vertical_{false}, auto_flip_{false}, put_markers_count_to_covariance_{false};
+  double max_reprojection_error_;
+  size_t min_markers_;
   std::vector<int> ids_;
   std::vector<std::vector<cv::Point3f>> object_points_;
   MarkerArray map_markers_;

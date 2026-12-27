@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -48,6 +49,10 @@ public:
     calc_flow_gyro_ = declare_parameter<bool>("calc_flow_gyro", false);
     flow_gyro_default_ = declare_parameter<double>("flow_gyro_default", NAN);
     disable_on_vpe_ = declare_parameter<bool>("disable_on_vpe", false);
+    vpe_timeout_ = declare_parameter<double>("vpe_timeout", 0.5);
+    if (!std::isfinite(vpe_timeout_) || vpe_timeout_ < 0.0) {
+      throw std::invalid_argument("VPE timeout must be finite and nonnegative");
+    }
     local_frame_id_ = declare_parameter<std::string>("local_frame", "map");
     fcu_frame_id_ = declare_parameter<std::string>("fcu_frame", "base_link");
     image_topic_ = declare_parameter<std::string>("image_topic", "/main_camera/image_raw");
@@ -66,8 +71,8 @@ public:
     flow_.distance = -1.0F;
     flow_.temperature = 0.0F;
 
-    image_sub_.subscribe(this, image_topic_, rmw_qos_profile_sensor_data);
-    info_sub_.subscribe(this, camera_info_topic_, rmw_qos_profile_sensor_data);
+    image_sub_.subscribe(this, image_topic_, qos.get_rmw_qos_profile());
+    info_sub_.subscribe(this, camera_info_topic_, qos.get_rmw_qos_profile());
     sync_.registerCallback([this](const Image::ConstSharedPtr & image, const Info::ConstSharedPtr & info,
       const auto & ...) {
       try {
@@ -194,9 +199,13 @@ private:
   void process_image(const Image::ConstSharedPtr & message, const Info::ConstSharedPtr & info)
   {
     const rclcpp::Time stamp(message->header.stamp);
-    if (!enabled_ || (last_vpe_stamp_ && last_vpe_stamp_->nanoseconds() &&
-      (stamp - *last_vpe_stamp_).seconds() < 0.1))
+    if (!enabled_) {
+      return;
+    }
+    if (disable_on_vpe_ && last_vpe_stamp_ && last_vpe_stamp_->nanoseconds() &&
+      (stamp - *last_vpe_stamp_).seconds() < vpe_timeout_)
     {
+      previous_stamp_.reset();
       return;
     }
     if (info->k[0] <= 0 || info->k[4] <= 0 || info->header.frame_id != message->header.frame_id) {
@@ -297,6 +306,7 @@ private:
   bool enabled_{true};
   bool calc_flow_gyro_{false};
   bool disable_on_vpe_{false};
+  double vpe_timeout_;
   int roi_px_{128};
   double roi_rad_{0.0};
   double flow_gyro_default_{NAN};

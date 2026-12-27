@@ -22,6 +22,7 @@ from mavros_msgs.msg import OpticalFlowRad, State
 from mavros_msgs.srv import CommandBool, SetMode
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.task import Future
+from rclpy.time import Time
 import numpy as np
 import rclpy
 from rclpy.duration import Duration
@@ -215,10 +216,10 @@ def check_vpe_anchor(node, reliable):
                    "VPE anchor endpoints did not match")
         spin_for(node, 0.4)
         start = node.get_clock().now()
-        # Confirm both anchors. The intervening 1 m step in 0.1 s is exactly at the jump limit.
+        # Confirm both anchors. The intervening 1 m step in 0.2 s is exactly at the jump limit.
         observations = (
             (0.0, 1.0, None), (0.05, 1.0, None), (0.1, 1.0, 3.0),
-            (0.2, 2.0, 4.0),
+            (0.3, 2.0, 4.0),
             (0.8, 3.0, None), (0.85, 3.0, None), (0.9, 3.0, 3.0),
         )
         for t, raw_x, expected in observations:
@@ -336,9 +337,16 @@ def check_camera(node):
     node.destroy_publisher(calibration)
 
 
-def check_flow_frames(node, reliable):
+def check_flow_frames(node, reliable, estimate_input):
     flow = []
-    sub = node.create_subscription(OpticalFlowRad, "/mavros/px4flow/raw/send", flow.append, reliable)
+    frame_stamps = set()
+
+    def on_flow(sample):
+        # The preceding camera check can still have frames in flight.
+        if Time.from_msg(sample.header.stamp).nanoseconds in frame_stamps:
+            flow.append(sample)
+
+    sub = node.create_subscription(OpticalFlowRad, "/mavros/px4flow/raw/send", on_flow, reliable)
     images = node.create_publisher(Image, "/main_camera/image_raw", qos_profile_sensor_data)
     calibration = node.create_publisher(CameraInfo, "/main_camera/camera_info", qos_profile_sensor_data)
     static_tf = StaticTransformBroadcaster(node)
@@ -372,6 +380,16 @@ def check_flow_frames(node, reliable):
 
     textured = np.random.default_rng(17).integers(0, 256, (160, 160), dtype=np.uint8)
 
+    def frame(stamp, pixels):
+        frame_stamps.add(stamp.nanoseconds)
+        image = Image(width=160, height=160, encoding="mono8", step=160, data=pixels.tobytes())
+        image.header.frame_id = transform.child_frame_id
+        image.header.stamp = stamp.to_msg()
+        info.header = image.header
+        calibration.publish(info)
+        images.publish(image)
+        spin_for(node, 0.08)
+
     def frame_pair(first, second, interval, body_delta=None):
         start = node.get_clock().now() - Duration(seconds=0.075)
         if body_delta is not None:
@@ -389,14 +407,8 @@ def check_flow_frames(node, reliable):
             rotation.w = np.sqrt(1.0 - np.dot(body_delta, body_delta))
             dynamic_tf.sendTransform([initial, final])
             spin_for(node, 0.05)
-        for offset, pixels in ((0, first), (interval, second)):
-            image = Image(width=160, height=160, encoding="mono8", step=160, data=pixels.tobytes())
-            image.header.frame_id = transform.child_frame_id
-            image.header.stamp = (start + Duration(nanoseconds=offset)).to_msg()
-            info.header = image.header
-            calibration.publish(info)
-            images.publish(image)
-            spin_for(node, 0.08)
+        frame(start, first)
+        frame(start + Duration(nanoseconds=interval), second)
         spin_for(node, 0.12)
 
     frame_pair(textured, textured, 115000000)
@@ -414,6 +426,22 @@ def check_flow_frames(node, reliable):
     np.testing.assert_allclose(
         (flow[-1].integrated_xgyro, flow[-1].integrated_ygyro, flow[-1].integrated_zgyro),
         2.0 * delta, atol=1e-5, rtol=0)
+
+    # A late VPE update keeps the camera interval below the separate 100 ms gap
+    # guard. Only resetting the flow baseline can prevent a stale comparison.
+    last = Time.from_msg(flow[-1].header.stamp)
+    flow.clear()
+    vision = PoseStamped()
+    vision.header.stamp = (last - Duration(nanoseconds=440_000_000)).to_msg()
+    vision.pose.position.x = 0.5
+    estimate_input.publish(vision)
+    spin_for(node, 0.1)
+    frame(last + Duration(nanoseconds=30_000_000), textured)  # 470 ms, suppressed.
+    frame(last + Duration(nanoseconds=60_000_000), textured)  # 500 ms, new baseline.
+    frame(last + Duration(nanoseconds=90_000_000), textured)
+    spin_until(node, lambda: flow, "Flow did not resume after VPE timed out")
+    assert len(flow) == 1 and flow[0].integration_time_us == 30000
+    assert flow[0].header.stamp == (last + Duration(nanoseconds=90_000_000)).to_msg()
     for pub in inputs:
         node.destroy_publisher(pub)
     node.destroy_subscription(sub)
@@ -693,7 +721,7 @@ def main():
 
             if not args.mavros:
                 check_camera(node)
-                check_flow_frames(node, reliable)
+                check_flow_frames(node, reliable, estimate_input)
                 check_offboard(node, state_pub, reliable, latched)
                 check_vpe_anchor(node, reliable)
     finally:

@@ -31,6 +31,8 @@ aruco:
 aruco_map:
   map_file: map.txt
   dictionary: 2
+  max_reprojection_error: 4.0  # RMS in pixels at 320x240. Set to 0.0 to disable filtering.
+  min_markers: 1               # Minimum number of inlier markers for a map pose.
   frame_id: aruco_map
   enabled: true
   image_axis: true
@@ -66,6 +68,7 @@ optical_flow:
   roi_rad: 0.8
   calc_flow_gyro: true   # PX4 v1.13 LPE gyro compensation requires finite samples.
   disable_on_vpe: true
+  vpe_timeout: 0.5       # Seconds to suppress flow after the last VPE measurement.
   local_frame: map
   fcu_frame: base_link
 
@@ -77,8 +80,10 @@ vpe_publisher:
   offset_init_max_jump: 0.35   # m
   offset_init_max_yaw_jump: 0.35  # rad
   offset_init_max_gap: 0.5     # s
-  max_pose_jump: 0.5           # m, 0 disables the in-flight jump filter.
-  max_jump_speed: 5.0          # m/s added to the jump allowance over elapsed time.
+  max_pose_jump: 0.30          # m, 0.0 disables the position jump filter.
+  max_jump_speed: 3.5          # m/s added to the position allowance over elapsed time.
+  max_yaw_jump: 0.35           # rad, 0.0 disables the yaw jump filter.
+  max_yaw_rate: 4.0            # rad/s added to the yaw allowance over elapsed time.
   publish_pose_cov: false
   local_frame: map
   child_frame: base_link

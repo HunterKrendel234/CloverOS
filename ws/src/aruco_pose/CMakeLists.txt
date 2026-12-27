@@ -55,5 +55,10 @@ install(PROGRAMS
   DESTINATION lib/${PROJECT_NAME}
 )
 
+if(BUILD_TESTING)
+  find_package(ament_cmake_ros REQUIRED)
+  ament_add_ros_isolated_pytest_test(aruco_map test/test_aruco_map.py TIMEOUT 90)
+endif()
+
 ament_export_dependencies(cv_bridge clover_msgs rclcpp rclcpp_components sensor_msgs)
 ament_package()
