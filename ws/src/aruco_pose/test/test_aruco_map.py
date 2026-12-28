@@ -10,11 +10,13 @@ from ament_index_python.packages import get_package_prefix
 from clover_msgs.msg import Marker, MarkerArray
 from composition_interfaces.srv import LoadNode
 import cv2
-from geometry_msgs.msg import PoseWithCovarianceStamped
+from geometry_msgs.msg import PoseWithCovarianceStamped, TransformStamped
 import numpy as np
 import rclpy
+from rclpy.duration import Duration
 from rclpy.parameter import Parameter
 from rclpy.qos import qos_profile_sensor_data
+from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, Image
 from tf2_msgs.msg import TFMessage
 
@@ -61,12 +63,12 @@ class ArucoMapTest(unittest.TestCase):
             self.assertLess(time.monotonic(), deadline, "Missing map component response")
             rclpy.spin_once(self.node, timeout_sec=0.05)
 
-    def frame(self, ids, expected, *, wrong_id=False, deform=False, info=None,
+    def frame(self, ids, expected, *, wrong_id=False, deform=False, info=None, stamp=None,
               noise_px=0.1, seed=42, edge_error_px=0.0, max_distance=0.02, max_angle_deg=1.0):
         if info is None:
             info = CameraInfo(width=320, height=240)
             info.k = [240., 0., 160., 0., 240., 120., 0., 0., 1.]
-        info.header.stamp = self.node.get_clock().now().to_msg()
+        info.header.stamp = (stamp or self.node.get_clock().now()).to_msg()
         info.header.frame_id = "camera"
         distortion = np.asarray(info.d) if info.d else None
         image = Image(header=info.header, width=320, height=240, encoding="mono8",
@@ -121,6 +123,39 @@ class ArucoMapTest(unittest.TestCase):
         angle = 2 * math.acos(min(1., abs(np.dot(q, [r.x, r.y, r.z, r.w]))))
         self.assertLess(distance, max_distance)
         self.assertLess(math.degrees(angle), max_angle_deg)
+
+    def test_recent_vertical_without_waiting(self):
+        # A frozen ROS clock prevents a timed TF wait from ever reaching its deadline.
+        self.start(known_vertical="map", use_sim_time=True)
+        publisher = self.node.create_publisher(TFMessage, "/tf", 1)
+        self.wait_until(lambda: publisher.get_subscription_count() >= 2)
+        stamp = Time(seconds=10)
+        vertical = TransformStamped(child_frame_id="camera")
+        vertical.header.frame_id = "map"
+        vertical.header.stamp = stamp.to_msg()
+        tilt = 0.01
+        vertical.transform.rotation.x = math.cos(tilt / 2)
+        vertical.transform.rotation.w = math.sin(tilt / 2)
+
+        def normal_y(age_ms):
+            camera_stamp = stamp + Duration(nanoseconds=age_ms * 1_000_000)
+            self.frame([100, 101, 110, 111], 4, stamp=camera_stamp)
+            q = self.poses[-1].pose.pose.orientation
+            # The board normal is independent of heading. PnP alone gives zero tilt.
+            return 2 * (q.y * q.z - q.w * q.x)
+
+        def vertical_ready():
+            self.transforms.clear()
+            publisher.publish(TFMessage(transforms=[vertical]))
+            self.wait_until(lambda: self.transforms)  # Consume our own TF before the board TF.
+            return math.isclose(normal_y(0), math.sin(tilt), abs_tol=1e-5)
+
+        # Confirm delivery to the component's TF listener with an exact-stamp observation.
+        self.wait_until(vertical_ready)
+        for age_ms in (16, 500, 501, -500, -501):
+            with self.subTest(age_ms=age_ms):
+                expected = math.sin(tilt) if abs(age_ms) <= 500 else 0.0
+                self.assertAlmostEqual(normal_y(age_ms), expected, places=5)
 
     def test_wrong_id_and_inlier_centroid(self):
         self.start(known_vertical="camera", flip_vertical=True, min_markers=4)

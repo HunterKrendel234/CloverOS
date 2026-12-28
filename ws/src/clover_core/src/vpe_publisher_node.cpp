@@ -296,12 +296,14 @@ private:
     if (stale_pose((now() - stamp).seconds())) {
       return;
     }
-    const auto wait = rclcpp::Duration::from_seconds(0.02);
     try {
       RawPose raw;
       if (frame_id_.empty()) {
         raw = pose;
       } else {
+        // The map broadcasts this transform just before the pose. Allow for listener delivery.
+        const auto wait = tf_buffer_.canTransform(frame_id_, child_frame_id_, stamp) ?
+          rclcpp::Duration::from_nanoseconds(0) : rclcpp::Duration::from_seconds(0.005);
         const auto tf = tf_buffer_.lookupTransform(frame_id_, child_frame_id_, stamp, wait);
         raw.position.x = tf.transform.translation.x;
         raw.position.y = tf.transform.translation.y;
@@ -321,7 +323,7 @@ private:
         if (!confirm_offset(raw, stamp)) {
           return;
         }
-        lock_offset(raw, stamp, wait);
+        lock_offset(raw, stamp, rclcpp::Duration::from_seconds(0.02));
       } else if (reject_jump(raw, stamp)) {
         return;
       }

@@ -62,7 +62,7 @@ aruco_detect:
   use_map_markers: true
   length: 0.22
   frame_id_prefix: aruco_
-  transform_timeout: 0.1
+  transform_timeout: 0.0  # Legacy parameter. Vertical TF lookups are non-blocking.
   known_vertical: map
   auto_flip: false
 

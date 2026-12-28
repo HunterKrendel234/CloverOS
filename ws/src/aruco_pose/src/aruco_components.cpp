@@ -1,6 +1,5 @@
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cmath>
 #include <fstream>
 #include <memory>
@@ -41,6 +40,7 @@
 #include <tf2/LinearMath/Matrix3x3.hpp>
 #include <tf2/LinearMath/Quaternion.hpp>
 #include <tf2/LinearMath/Transform.hpp>
+#include <tf2/time.hpp>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
 #include <tf2_ros/buffer.hpp>
 #include <tf2_ros/static_transform_broadcaster.hpp>
@@ -52,8 +52,6 @@
 
 namespace aruco_pose
 {
-
-using namespace std::chrono_literals;
 
 using Marker = clover_msgs::msg::Marker;
 using MarkerArray = clover_msgs::msg::MarkerArray;
@@ -163,6 +161,32 @@ void set_marker_corners(Marker & marker, const std::vector<cv::Point2f> & corner
   marker.c4.y = corners[3].y;
 }
 
+std::optional<geometry_msgs::msg::Quaternion> find_vertical(
+  rclcpp::Node & node, const tf2_ros::Buffer & buffer, const std::string & camera_frame,
+  const std::string & known_vertical, const rclcpp::Time & stamp)
+{
+  if (known_vertical.empty()) {
+    return std::nullopt;
+  }
+  try {
+    if (buffer.canTransform(camera_frame, known_vertical, stamp)) {
+      return buffer.lookupTransform(camera_frame, known_vertical, stamp).transform.rotation;
+    }
+    // The camera stamp can lead MAVROS attitude. Never wait for the next IMU sample.
+    const auto latest = buffer.lookupTransform(camera_frame, known_vertical, tf2::TimePointZero);
+    const double age = (stamp - rclcpp::Time(latest.header.stamp)).seconds();
+    if (std::abs(age) <= 0.5) {
+      return latest.transform.rotation;
+    }
+    RCLCPP_WARN_THROTTLE(node.get_logger(), *node.get_clock(), 5000,
+      "Known vertical transform outside camera time window (age %.3f s)", age);
+  } catch (const tf2::TransformException & error) {
+    RCLCPP_WARN_THROTTLE(node.get_logger(), *node.get_clock(), 5000,
+      "Known vertical transform unavailable: %s", error.what());
+  }
+  return std::nullopt;
+}
+
 geometry_msgs::msg::Quaternion align_to_vertical(
   const geometry_msgs::msg::Quaternion & orientation,
   const geometry_msgs::msg::Quaternion & vertical, bool flip_vertical, bool auto_flip)
@@ -220,8 +244,7 @@ public:
     known_vertical_ = declare_parameter<std::string>("known_vertical", "");
     flip_vertical_ = declare_parameter<bool>("flip_vertical", false);
     auto_flip_ = declare_parameter<bool>("auto_flip", false);
-    transform_timeout_ = std::chrono::duration<double>(
-      declare_parameter<double>("transform_timeout", 0.02));
+    declare_parameter<double>("transform_timeout", 0.0);  // Legacy parameter, lookups never wait.
     for (const auto & [name, value] : get_node_parameters_interface()->get_parameter_overrides()) {
       if (name.starts_with("length_override.")) {
         const auto id = std::stoi(name.substr(16));
@@ -410,15 +433,10 @@ private:
       const bool any_pose = std::any_of(ids.begin(), ids.end(), needs_pose);
       const auto camera = any_pose ? camera_matrix(*info) : cv::Mat{};
       const auto distortion = any_pose ? distortion_coefficients(*info) : cv::Mat{};
-      geometry_msgs::msg::TransformStamped vertical;
-      if (any_pose && !known_vertical_.empty()) {
-        try {
-          vertical = tf_buffer_.lookupTransform(message->header.frame_id, known_vertical_,
-            rclcpp::Time(message->header.stamp), rclcpp::Duration::from_seconds(transform_timeout_.count()));
-        } catch (const tf2::TransformException & error) {
-          RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
-            "Known vertical transform unavailable: %s", error.what());
-        }
+      std::optional<geometry_msgs::msg::Quaternion> vertical;
+      if (any_pose) {
+        vertical = find_vertical(*this, tf_buffer_, message->header.frame_id, known_vertical_,
+          rclcpp::Time(message->header.stamp));
       }
       std::vector<geometry_msgs::msg::TransformStamped> transforms;
       std::unordered_set<int> sent;
@@ -451,9 +469,9 @@ private:
           marker.pose.position.y = translation[1];
           marker.pose.position.z = translation[2];
           marker.pose.orientation = quaternion_from_rvec(rotation);
-          if (!vertical.header.frame_id.empty()) {
+          if (vertical) {
             marker.pose.orientation = align_to_vertical(
-              marker.pose.orientation, vertical.transform.rotation, flip_vertical_, auto_flip_);
+              marker.pose.orientation, *vertical, flip_vertical_, auto_flip_);
           }
           if (send_tf_ && !map_ids_.contains(id) && sent.insert(id).second) {
             geometry_msgs::msg::TransformStamped transform;
@@ -496,7 +514,6 @@ private:
   int dictionary_id_{2};
   std::string frame_prefix_, image_topic_, camera_info_topic_;
   std::string known_vertical_;
-  std::chrono::duration<double> transform_timeout_{0.1};
   std::unordered_set<int> map_ids_;
   std::unordered_map<int, double> length_overrides_;
   std::unordered_map<int, double> map_lengths_;
@@ -834,22 +851,6 @@ private:
     static_transform_broadcaster_->sendTransform(marker_transforms);
   }
 
-  std::optional<geometry_msgs::msg::Quaternion> find_vertical(
-    const std::string & camera_frame, const rclcpp::Time & stamp)
-  {
-    if (known_vertical_.empty()) {
-      return std::nullopt;
-    }
-    try {
-      return tf_buffer_.lookupTransform(camera_frame, known_vertical_, stamp,
-        rclcpp::Duration::from_seconds(0.02)).transform.rotation;
-    } catch (const tf2::TransformException & error) {
-      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
-        "Known vertical transform unavailable: %s", error.what());
-    }
-    return std::nullopt;
-  }
-
   void process(const Image::ConstSharedPtr & image, const Info::ConstSharedPtr & info,
     const MarkerArray::ConstSharedPtr & markers)
   {
@@ -1019,7 +1020,9 @@ private:
     transform.header = detected.header;
     transform.child_frame_id = frame_id_;
     transform.transform.rotation = quaternion_from_rvec(rotation);
-    if (const auto vertical = find_vertical(detected.header.frame_id, markers_stamp)) {
+    if (const auto vertical = find_vertical(
+        *this, tf_buffer_, detected.header.frame_id, known_vertical_, markers_stamp))
+    {
       transform.transform.rotation = align_to_vertical(
         transform.transform.rotation, *vertical, flip_vertical_, auto_flip_);
     }
