@@ -19,7 +19,6 @@
 #include <message_filters/subscriber.hpp>
 #include <message_filters/time_synchronizer.hpp>
 #include <opencv2/calib3d.hpp>
-#include <opencv2/core/utility.hpp>
 #include <opencv2/imgproc.hpp>
 #include <rcl_interfaces/msg/set_parameters_result.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -42,7 +41,6 @@ public:
   explicit OpticalFlowNode(const rclcpp::NodeOptions & options)
   : Node("optical_flow", options), tf_buffer_(get_clock())
   {
-    cv::setNumThreads(1);
     enabled_ = declare_parameter<bool>("enabled", true);
     roi_px_ = declare_parameter<int>("roi", 128);
     roi_rad_ = declare_parameter<double>("roi_rad", 0.0);

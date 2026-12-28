@@ -62,7 +62,7 @@ class ArucoMapTest(unittest.TestCase):
             rclpy.spin_once(self.node, timeout_sec=0.05)
 
     def frame(self, ids, expected, *, wrong_id=False, deform=False, info=None,
-              noise_px=0.1, seed=42, max_distance=0.02, max_angle_deg=1.0):
+              noise_px=0.1, seed=42, edge_error_px=0.0, max_distance=0.02, max_angle_deg=1.0):
         if info is None:
             info = CameraInfo(width=320, height=240)
             info.k = [240., 0., 160., 0., 240., 120., 0., 0., 1.]
@@ -85,6 +85,9 @@ class ArucoMapTest(unittest.TestCase):
                 pixels += rng.normal(0.0, noise_px, size=pixels.shape)
             if deform:
                 pixels[0, 0] += [35., 30.]
+            if i == ids[-1] and edge_error_px:
+                # Alternate directions so a translation cannot absorb the corner errors.
+                pixels[:, 0, 0] += edge_error_px * np.array([1., -1., 1., -1.])
             marker = Marker(id=i, length=0.18)
             for corner, (x, y) in zip((marker.c1, marker.c2, marker.c3, marker.c4), pixels[:, 0]):
                 corner.x, corner.y = float(x), float(y)
@@ -132,13 +135,14 @@ class ArucoMapTest(unittest.TestCase):
         info.k = [166.24, 0., 160., 0., 166.59, 120., 0., 0., 1.]
         info.d = [0.215356885, -0.117472846, -0.000306197672, -0.000109444025,
                   -0.00453657258, 0.573090623, -0.127574577, -0.0286125589]
-        # With this noise sample OpenCV 4.6 initially misses one corner of ID 110.
-        # Its four-corner RMS after refitting the other five markers is below 4 px.
+        # RANSAC must retain the six noisy inliers and exclude the false map ID.
         self.frame([90, 91, 92, 110, 111, 112, 101], 6, wrong_id=True, info=info,
                    noise_px=1.0, seed=6, max_distance=0.05, max_angle_deg=2.0)
 
     def test_default_filter_and_single_marker_rms(self):
         self.start()
+        self.frame([100, 101, 110, 111], 4, edge_error_px=4.5)
+        self.frame([100, 101, 110, 111], 3, edge_error_px=5.5)
         self.frame([100, 101, 110, 111], 3, wrong_id=True)
         self.frame([110], 1)
         self.frame([110], 0, deform=True)

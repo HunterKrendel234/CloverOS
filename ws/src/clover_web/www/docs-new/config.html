@@ -79,6 +79,8 @@ nano ~/clover.yaml</code></pre></div>
   </thead>
   <tbody>
     <tr><td><a href="aruco.html">aruco</a></td><td><code>map: map.txt</code>, <code>length: 0.22</code> м для одиночных меток вне карты, <code>placement: floor</code>, <code>dictionary: 2</code>, <code>known_vertical: map</code>.</td></tr>
+    <tr><td><a href="aruco.html#markers">aruco_detect</a></td><td><code>estimate_map_marker_poses: false</code> сохраняет только углы, номер и размер меток карты, если отладка и визуализация выключены. Для уточнения углов заданы <code>cornerRefinementWinSize: 3</code> и <code>cornerRefinementMaxIterations: 15</code>.</td></tr>
+    <tr><td><a href="aruco.html#vpe">aruco_map</a></td><td><code>max_reprojection_error: 5.0</code> пикселей при 320×240. Для отбора меток RANSAC выполняет до 40 итераций.</td></tr>
     <tr><td><a href="camera_setup.html">camera_ros и camera_splitter</a></td><td>Захват 960×720 YUYV. Основной поток 320×240 с пределом 35 FPS, HD 960×720 с пределом 5 FPS.</td></tr>
     <tr><td><a href="laser.html">rangefinder</a></td><td>I²C 1, адрес 41, измерение 100 мс, диапазон до 4 м.</td></tr>
     <tr><td><a href="leds.html">led</a></td><td><code>led_count: 72</code>, <code>gpio_pin: 21</code>, <code>brightness: 64</code>, <code>hardware_enabled: true</code>, <code>startup_effect: fill</code>, <code>startup_rgb: [255, 255, 255]</code>, <code>led_notify: true</code>.</td></tr>
@@ -128,6 +130,10 @@ ros2 run clover_peripherals clover-led fill 0 80 0</code></pre></div>
 
 <h2 id="vpe">Привязка карты в vpe_publisher</h2>
 
+<p>Параметр <code>cv_threads: 2</code> в разделе <code>aruco_detect</code> задаёт число потоков OpenCV при запуске детектора. Настройка общая для всех узлов в <code>clover_camera_container</code>. Значение <code>0</code> оставляет текущую настройку OpenCV.</p>
+
+<p>При <code>camera_ros.use_node_time: false</code> камера OV5647 отмечает начало кадра. При 30 кадрах/с поправка <code>timestamp_offset: 0.016</code> в разделе <code>camera_splitter</code> прибавляет 16 мс к меткам времени <code>/main_camera/image_raw</code> и <code>/main_camera/camera_info</code>, чтобы они соответствовали середине кадра. Время HD и частота публикации не меняются. Значение <code>0.0</code> отключает поправку.</p>
+
 <p>Узел <code>vpe_publisher</code> связывает координаты карты с локальной системой PX4. Он сравнивает соседние наблюдения и фиксирует привязку по последнему кадру согласованной серии. При слишком большом сдвиге, повороте или перерыве отсчёт начинается заново.</p>
 
 <div class="table-wrap">
@@ -136,6 +142,7 @@ ros2 run clover_peripherals clover-led fill 0 80 0</code></pre></div>
     <tr><th>Параметр</th><th>По умолчанию</th><th>Как работает</th></tr>
   </thead>
   <tbody>
+    <tr><td><code>max_latency</code></td><td>0,105 с</td><td>При задержке свыше 90 мс узел предупреждает о ней в журнале. Оценки старше 105 мс он отбрасывает до отправки в MAVROS, поэтому они не продлевают паузу Optical Flow. Значение <code>0.0</code> отключает отбрасывание.</td></tr>
     <tr><td><code>offset_init_samples</code></td><td>3</td><td>Число последовательных наблюдений. Значение 1 позволяет сразу принять первый кадр.</td></tr>
     <tr><td><code>offset_init_max_jump</code></td><td>0,35 м</td><td>Допустимое смещение между соседними кадрами при привязке.</td></tr>
     <tr><td><code>offset_init_max_yaw_jump</code></td><td>0,35 рад</td><td>Допустимое изменение курса, примерно 20°.</td></tr>

@@ -105,6 +105,10 @@ ros2 topic echo /aruco_detect/markers --once --qos-reliability best_effort</code
 
 <p>В сообщении <code>MarkerArray</code> лежит список меток одного кадра. Слой <a href="programming.html#compat">rospy</a> сам подбирает параметры подписки. Пустой список означает, что в полученном кадре нет распознанных меток. Если сообщения нет 3 с, ожидание завершится ошибкой.</p>
 
+<p>Для меток из карты детектор по умолчанию передаёт номер, размер и четыре угла. Поле <code>pose</code> при этом не содержит измерения. Подписка на <code>/aruco_detect/markers</code> сама по себе не включает расчёт поз. Если нужны позы отдельных меток карты, задайте <code>estimate_map_marker_poses: true</code> в разделе <code>aruco_detect</code>. Для меток вне карты расчёт поз и публикация TF сохраняются.</p>
+
+<p>Подписка на <code>/aruco_detect/debug</code> или <code>/aruco_detect/visualization</code> также включает расчёт поз меток карты. Закройте эти потоки после проверки, чтобы снизить нагрузку на Raspberry Pi.</p>
+
 <div class="code-block"><div class="code-head"><span>python</span><button class="code-copy" type="button">Копировать</button></div>
 <pre><code>import rospy
 from clover_msgs.msg import MarkerArray
@@ -123,12 +127,13 @@ finally:
 
 <h2 id="vpe">Как PX4 получает координаты</h2>
 
-<p>В разделе <code>aruco_map</code> параметр <code>max_reprojection_error</code> задаёт предел среднеквадратичной ошибки проекции углов меток. По умолчанию это 4 пикселя при 320×240. Ноль отключает проверку ошибки. Если одна из нескольких меток превышает порог, узел повторно вычисляет позу по согласованным меткам. Для публикации позы нужно не менее <code>min_markers</code> меток (по умолчанию одна).</p>
+<p>В разделе <code>aruco_map</code> параметр <code>max_reprojection_error</code> задаёт предел среднеквадратичной ошибки проекции углов меток. По умолчанию это 5 пикселей при 320×240. Ноль отключает проверку ошибки. Если одна из нескольких меток превышает порог, узел отбирает согласованные метки с помощью RANSAC (до 40 итераций) и повторно вычисляет позу. Для публикации позы нужно не менее <code>min_markers</code> меток (по умолчанию одна).</p>
 
 <p>VPE означает оценку положения по изображению. При включённом <code>aruco_vpe</code> узел читает <code>/aruco_map/pose</code>, связывает <code>aruco_map_detected</code> с локальной системой и передаёт результат в <code>/mavros/vision_pose/pose</code>. Система <code>aruco_map</code> служит для полётных команд.</p>
 
 <div class="code-block"><div class="code-head"><span>yaml</span><button class="code-copy" type="button">Копировать</button></div>
 <pre><code>vpe_publisher:
+  max_latency: 0.105
   offset_timeout: 3.0
   offset_init_samples: 3
   offset_init_max_jump: 0.35
@@ -139,6 +144,8 @@ finally:
   max_yaw_jump: 0.35
   max_yaw_rate: 4.0</code></pre></div>
 
+<p>Возраст кадра отсчитывается от времени съёмки с учётом <a href="config.html#vpe">поправки камеры</a>. Если задержка превышает 90 мс, в журнале появляется предупреждение <code>High VPE latency</code>. При задержке свыше 105 мс узел пишет <code>Dropping stale VPE pose</code> и пропускает кадр. Такой кадр не продлевает паузу Optical Flow. При штатных настройках поток возобновляется через 0,5 с после последней принятой оценки.</p>
+
 <p>Узел <code>vpe_publisher</code> связывает координаты карты с локальной системой PX4. Он сравнивает соседние наблюдения и фиксирует привязку по последнему кадру согласованной серии. При слишком большом сдвиге, повороте или перерыве отсчёт начинается заново.</p>
 
 <div class="table-wrap">
@@ -147,6 +154,7 @@ finally:
     <tr><th>Параметр</th><th>По умолчанию</th><th>Как работает</th></tr>
   </thead>
   <tbody>
+    <tr><td><code>max_latency</code></td><td>0,105 с</td><td>Предельный возраст оценки для отправки в MAVROS. Ноль отключает отбрасывание по возрасту.</td></tr>
     <tr><td><code>offset_init_samples</code></td><td>3</td><td>Число последовательных наблюдений. Значение 1 позволяет сразу принять первый кадр.</td></tr>
     <tr><td><code>offset_init_max_jump</code></td><td>0,35 м</td><td>Допустимое смещение между соседними кадрами при привязке.</td></tr>
     <tr><td><code>offset_init_max_yaw_jump</code></td><td>0,35 рад</td><td>Допустимое изменение курса, примерно 20°.</td></tr>

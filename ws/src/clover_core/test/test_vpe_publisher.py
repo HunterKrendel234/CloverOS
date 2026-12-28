@@ -13,6 +13,7 @@ import rclpy
 from rclpy.parameter import Parameter
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from rclpy.time import Time
+from rosgraph_msgs.msg import Clock
 from std_srvs.srv import Trigger
 from tf2_msgs.msg import TFMessage
 
@@ -104,6 +105,23 @@ class VpePublisherTest(unittest.TestCase):
         self.assertEqual(output.header.frame_id, "map")
         self.assertAlmostEqual(output.pose.position.x, expected[0])
         self.assertAlmostEqual(output.pose.position.y, expected[1])
+
+    def test_max_latency_uses_last_accepted_pose_and_time(self):
+        clock = self.node.create_publisher(Clock, "/clock", 1)
+        self.start(use_sim_time=True, max_latency=0.105, offset_init_samples=1)
+        self.wait_until(clock.get_subscription_count)
+
+        def set_time(ms):
+            clock.publish(Clock(clock=Time(seconds=100, nanoseconds=ms * 1_000_000).to_msg()))
+            rclpy.spin_once(self.node, timeout_sec=0.1)
+
+        set_time(200)
+        self.frame(0.094, x=2.0)  # 106 ms old, must not establish the offset.
+        self.frame(0.095, expected=(0, 0), lock=True)  # Exactly 105 ms is valid.
+        set_time(400)
+        self.frame(0.275, x=-0.2)  # Newer timestamp, but already 125 ms old.
+        # 1.1 m fits the 255 ms allowance only if neither the pose nor its stamp changed.
+        self.frame(0.350, x=1.1, expected=(1.1, 0))
 
     def test_false_marker_then_fast_flight(self):
         self.start()

@@ -31,7 +31,7 @@ aruco:
 aruco_map:
   map_file: map.txt
   dictionary: 2
-  max_reprojection_error: 4.0  # RMS in pixels at 320x240. Set to 0.0 to disable filtering.
+  max_reprojection_error: 5.0  # RMS in pixels at 320x240. Set to 0.0 to disable filtering.
   min_markers: 1               # Minimum number of inlier markers for a map pose.
   frame_id: aruco_map
   enabled: true
@@ -45,6 +45,7 @@ aruco_map:
 
 aruco_detect:
   enabled: true
+  cv_threads: 2  # Shared by all OpenCV components in the camera container. 0 keeps the library setting.
   dictionary: 2
   adaptiveThreshConstant: 7.0
   adaptiveThreshWinSizeMin: 3
@@ -53,7 +54,10 @@ aruco_detect:
   minMarkerPerimeterRate: 0.075
   polygonalApproxAccuracyRate: 0.03
   cornerRefinementMethod: 1  # SUBPIX avoids the CONTOUR assertion in OpenCV 4.6.
+  cornerRefinementWinSize: 3
+  cornerRefinementMaxIterations: 15
   estimate_poses: true
+  estimate_map_marker_poses: false  # Use corners only unless debug or visualization needs poses.
   send_tf: true
   use_map_markers: true
   length: 0.22
@@ -74,6 +78,7 @@ optical_flow:
 
 vpe_publisher:
   frame_id: aruco_map
+  max_latency: 0.105  # s, drop older observations before MAVROS. 0.0 disables the guard.
   offset_frame_id: aruco_map
   offset_timeout: 3.0
   offset_init_samples: 3       # Consecutive observations required to anchor (1 for immediate lock).
@@ -131,6 +136,7 @@ camera_splitter:
   output_width: 320
   output_height: 240
   output_fps: 35.0
+  timestamp_offset: 0.016  # s, OV5647 start of frame to center row at 30 FPS (fast pair only).
   throttled_fps: 5.0
   jpeg_quality: 85
 

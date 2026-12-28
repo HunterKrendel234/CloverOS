@@ -16,6 +16,7 @@ import yaml
 
 from ament_index_python.packages import get_package_share_directory
 import cv2
+from clover_msgs.msg import MarkerArray
 from clover_msgs.srv import GetTelemetry, Navigate, SetPosition
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, TransformStamped
 from mavros_msgs.msg import OpticalFlowRad, State
@@ -249,7 +250,7 @@ def check_vpe_anchor(node, reliable):
             assert np.isclose(estimates[-1].pose.position.x, expected)
 
 
-def check_camera(node):
+def check_camera(node, timestamp_offset):
     qos = qos_profile_sensor_data
     images = node.create_publisher(Image, "/main_camera/image_raw_original", qos)
     calibration = node.create_publisher(CameraInfo, "/main_camera/camera_info_original", qos)
@@ -283,12 +284,15 @@ def check_camera(node):
             images.publish(msg)
             calibration.publish(info)
 
-        expected = (fast, infos) if hd_frames is None else (fast, infos, hd_frames)
+        def matched():
+            fast_stamp = (stamp + Duration(seconds=timestamp_offset)).to_msg()
+            return (fast and infos and fast[-1].header.stamp == infos[-1].header.stamp == fast_stamp
+                    and (hd_frames is None or hd_frames and hd_frames[-1].header.stamp == msg.header.stamp))
+
         publish()
         timer = node.create_timer(0.25, publish)
         try:
-            spin_until(node, lambda: all(frames and frames[-1].header.stamp == msg.header.stamp
-                                         for frames in expected), f"No matched camera outputs for {encoding}")
+            spin_until(node, matched, f"No matched camera outputs for {encoding}")
         finally:
             node.destroy_timer(timer)
         assert (fast[-1].width, fast[-1].height, fast[-1].encoding) == (320, 240, "bgr8")
@@ -313,13 +317,16 @@ def check_camera(node):
     assert cv2.imdecode(np.frombuffer(jpeg[-1].data, np.uint8), 1).shape == (720, 960, 3)
     send("rgb8")
     send("bgr8")
-    boards = []
+    boards, detections = [], []
     outputs.append(node.create_subscription(PoseWithCovarianceStamped, "/aruco_map/pose", boards.append, qos))
-    spin_until(node, outputs[-1].get_publisher_count, "Map pose endpoint missing")
+    outputs.append(node.create_subscription(MarkerArray, "/aruco_detect/markers", detections.append, qos))
+    spin_until(node, outputs[-2].get_publisher_count, "Map pose endpoint missing")
+    spin_until(node, outputs[-1].get_publisher_count, "Detector endpoint missing")
     dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_250)
     marker = cv2.aruco.drawMarker(dictionary, 1, 288)
     scene = np.full((720, 960), 255, np.uint8)
     scene[216:504, 336:624] = marker
+    scene[288:432, 72:216] = cv2.aruco.drawMarker(dictionary, 7, 144)
     msg = Image(width=960, height=720, encoding="bgr8", step=2880,
                 data=cv2.cvtColor(scene, cv2.COLOR_GRAY2BGR).tobytes())
     for i in range(10):
@@ -328,9 +335,12 @@ def check_camera(node):
         images.publish(msg)
         calibration.publish(info)
         spin_for(node, 0.1)
-        if boards:
+        if boards and detections and detections[-1].markers:
             break
     assert boards and 0.5 < boards[-1].pose.pose.position.z < 0.65, boards
+    markers = {m.id: m for m in detections[-1].markers}
+    assert markers[1].pose.position.z == 0.0, "A marker subscriber enabled map-marker PnP"
+    assert markers[7].pose.position.z > 0.0, "Missing pose for a marker outside the map"
     for sub in outputs:
         node.destroy_subscription(sub)
     node.destroy_publisher(images)
@@ -427,13 +437,24 @@ def check_flow_frames(node, reliable, estimate_input):
         (flow[-1].integrated_xgyro, flow[-1].integrated_ygyro, flow[-1].integrated_zgyro),
         2.0 * delta, atol=1e-5, rtol=0)
 
-    # A late VPE update keeps the camera interval below the separate 100 ms gap
-    # guard. Only resetting the flow baseline can prevent a stale comparison.
+    # A stale VPE observation must not suppress the next flow measurement.
     last = Time.from_msg(flow[-1].header.stamp)
     flow.clear()
     vision = PoseStamped()
     vision.header.stamp = (last - Duration(nanoseconds=440_000_000)).to_msg()
     vision.pose.position.x = 0.5
+    estimate_input.publish(vision)
+    spin_for(node, 0.1)
+    frame(last + Duration(nanoseconds=30_000_000), textured)
+    spin_until(node, lambda: flow, "Stale VPE suppressed optical flow")
+    flow.clear()
+
+    # Advance the camera timeline so a fresh pose tests the 500 ms suppression
+    # boundary without a camera gap over 100 ms across the suppressed frame.
+    vision_time = node.get_clock().now() + Duration(seconds=0.1)
+    last = vision_time + Duration(nanoseconds=440_000_000)
+    frame(last, textured)
+    vision.header.stamp = vision_time.to_msg()
     estimate_input.publish(vision)
     spin_for(node, 0.1)
     frame(last + Duration(nanoseconds=30_000_000), textured)  # 470 ms, suppressed.
@@ -569,6 +590,11 @@ def main():
     share = Path(get_package_share_directory("clover_bringup"))
     defaults = yaml.safe_load((share / "config/clover.yaml").read_text(encoding="utf-8"))
     assert defaults["vpe_publisher"]["force_init"] is False
+    assert defaults["vpe_publisher"]["max_latency"] == 0.105
+    assert defaults["camera_splitter"]["timestamp_offset"] == 0.016
+    assert defaults["aruco_map"]["max_reprojection_error"] == 5.0
+    assert defaults["aruco_detect"]["estimate_map_marker_poses"] is False
+    assert defaults["aruco_detect"]["cv_threads"] == 2
     map_path = share / "maps/map.txt"
     rclpy.init()
     node = rclpy.create_node("clover_graph_test")
@@ -589,10 +615,14 @@ def main():
     ]
     if not args.mavros:
         components[-1].extend(["-p", "force_init:=true", "-p", "force_init_duration:=0.3",
-                               "-p", "force_init_timeout:=0.8"])
+                               "-p", "force_init_timeout:=0.8",
+                               "-p", f"max_latency:={defaults['vpe_publisher']['max_latency']}"])
         components.insert(0, ["aruco_pose", "aruco_pose::ArucoDetectNode", "-p", "use_map_markers:=true",
+                              "-p", f"cornerRefinementWinSize:={defaults['aruco_detect']['cornerRefinementWinSize']}",
+                              "-p", f"cornerRefinementMaxIterations:={defaults['aruco_detect']['cornerRefinementMaxIterations']}",
                               "-e", "use_intra_process_comms:=true"])
         components.insert(0, ["clover_core", "clover_core::CameraSplitterNode",
+                              "-p", f"timestamp_offset:={defaults['camera_splitter']['timestamp_offset']}",
                               "-e", "use_intra_process_comms:=true"])
     if args.pose_cov:
         components[-1].extend(["-p", "publish_pose_cov:=true"])
@@ -720,7 +750,7 @@ def main():
                                            (0.0, 0.5, 0.0, 0.0, 0.0, np.pi / 2), atol=1e-6, rtol=0)
 
             if not args.mavros:
-                check_camera(node)
+                check_camera(node, defaults["camera_splitter"]["timestamp_offset"])
                 check_flow_frames(node, reliable, estimate_input)
                 check_offboard(node, state_pub, reliable, latched)
                 check_vpe_anchor(node, reliable)

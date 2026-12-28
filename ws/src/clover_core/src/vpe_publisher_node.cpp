@@ -47,6 +47,10 @@ public:
     max_jump_speed_ = declare_parameter<double>("max_jump_speed", 3.5);
     max_yaw_jump_ = declare_parameter<double>("max_yaw_jump", 0.35);
     max_yaw_rate_ = declare_parameter<double>("max_yaw_rate", 4.0);
+    max_latency_ = declare_parameter<double>("max_latency", 0.0);
+    if (!std::isfinite(max_latency_) || max_latency_ < 0.0) {
+      throw std::invalid_argument("max_latency must be finite and nonnegative");
+    }
     if (offset_init_samples_ < 1 ||
       !std::isfinite(offset_timeout) || offset_timeout <= 0.0 ||
       !std::isfinite(offset_init_max_jump_) || offset_init_max_jump_ <= 0.0 ||
@@ -275,9 +279,23 @@ private:
     publish_estimate(zero);
   }
 
+  bool stale_pose(double latency)
+  {
+    if (max_latency_ > 0.0 && latency > max_latency_) {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+        "Dropping stale VPE pose (latency %.1f ms > %.1f ms)", latency * 1000.0, max_latency_ * 1000.0);
+      return true;
+    }
+    return false;
+  }
+
   void publish_pose(const std_msgs::msg::Header & header, const geometry_msgs::msg::Pose & pose)
   {
     const rclcpp::Time stamp(header.stamp);
+    // Exclude stale observations from offset confirmation before waiting for TF.
+    if (stale_pose((now() - stamp).seconds())) {
+      return;
+    }
     const auto wait = rclcpp::Duration::from_seconds(0.02);
     try {
       RawPose raw;
@@ -315,6 +333,15 @@ private:
       }
       vpe.header.frame_id = local_frame_id_;
       vpe.header.stamp = stamp;
+      // TF lookups can consume the remaining latency budget.
+      const double latency = (now() - stamp).seconds();
+      if (stale_pose(latency)) {
+        return;
+      }
+      if (latency > 0.090) {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+          "High VPE latency: %.1f ms", latency * 1000.0);
+      }
       publish_estimate(vpe);
       vpe_stamp_ = stamp;
       last_raw_pose_ = raw;
@@ -330,7 +357,7 @@ private:
   double max_pose_jump_, max_jump_speed_, max_yaw_jump_, max_yaw_rate_;
   std::optional<rclcpp::Time> pending_stamp_;
   RawPose pending_raw_pose_, last_raw_pose_;
-  double timeout_, duration_;
+  double timeout_, duration_, max_latency_;
   bool reset_{true};
   std::optional<rclcpp::Time> local_stamp_, got_local_, vpe_stamp_;
   geometry_msgs::msg::TransformStamped offset_;

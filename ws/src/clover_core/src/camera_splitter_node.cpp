@@ -10,7 +10,6 @@
 
 #include <message_filters/subscriber.hpp>
 #include <message_filters/time_synchronizer.hpp>
-#include <opencv2/core/utility.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -33,7 +32,6 @@ public:
   explicit CameraSplitterNode(const rclcpp::NodeOptions & options)
   : Node("camera_splitter_node", options)
   {
-    cv::setNumThreads(1);
     const auto input_image_topic = declare_parameter<std::string>(
       "input_image_topic", "/main_camera/image_raw_original");
     const auto input_camera_info_topic = declare_parameter<std::string>(
@@ -47,11 +45,15 @@ public:
     output_width_ = declare_parameter<int>("output_width", 320);
     output_height_ = declare_parameter<int>("output_height", 240);
     output_fps_ = declare_parameter<double>("output_fps", 30.0);
+    timestamp_offset_ = declare_parameter<double>("timestamp_offset", 0.0);
     throttled_fps_ = declare_parameter<double>("throttled_fps", 5.0);
     jpeg_quality_ = declare_parameter<int>("jpeg_quality", 80);
 
     if (output_width_ <= 0 || output_height_ <= 0 || output_width_ % 2) {
       throw std::invalid_argument("output_width and output_height must be positive with an even width");
+    }
+    if (!std::isfinite(timestamp_offset_)) {
+      throw std::invalid_argument("timestamp_offset must be finite");
     }
     if (jpeg_quality_ < 0 || jpeg_quality_ > 100) {
       throw std::invalid_argument("jpeg_quality must be between 0 and 100");
@@ -152,10 +154,10 @@ private:
       const_cast<uint8_t *>(msg->data.data()), msg->step);
   }
 
-  static Image::UniquePtr bgr(const Image & source, int width, int height)
+  static Image::UniquePtr bgr(const std_msgs::msg::Header & header, int width, int height)
   {
     auto output = std::make_unique<Image>();
-    output->header = source.header;
+    output->header = header;
     output->encoding = "bgr8";
     output->width = width;
     output->height = height;
@@ -166,7 +168,8 @@ private:
 
   void split(const Image::ConstSharedPtr & msg, const Info & info)
   {
-    const double stamp = rclcpp::Time(msg->header.stamp).seconds();
+    const rclcpp::Time capture(msg->header.stamp);
+    const double stamp = capture.seconds();
     const bool raw = throttled_publisher_->get_subscription_count() +
       throttled_publisher_->get_intra_process_subscription_count() > 0;
     const bool jpeg = compressed_throttled_publisher_->get_subscription_count() +
@@ -185,10 +188,15 @@ private:
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "Invalid or mismatched camera calibration");
       return;
     }
+    // Shift only the synchronized fast pair to mid-frame exposure. HD and pacing use capture time.
+    auto header = msg->header;
+    if (timestamp_offset_ != 0.0) {
+      header.stamp = capture + rclcpp::Duration::from_seconds(timestamp_offset_);
+    }
     if (camera_info_publisher_->get_subscription_count() +
       camera_info_publisher_->get_intra_process_subscription_count() > 0)
     {
-      camera_info_publisher_->publish(scaled_camera_info(info, msg->header,
+      camera_info_publisher_->publish(scaled_camera_info(info, header,
         static_cast<double>(output_width_) / info.width, static_cast<double>(output_height_) / info.height));
     }
     if (image_publisher_->get_subscription_count() +
@@ -197,7 +205,7 @@ private:
       return;
     }
     const auto src = pixels(msg);
-    auto output = bgr(*msg, output_width_, output_height_);
+    auto output = bgr(header, output_width_, output_height_);
     cv::Mat dst(output_height_, output_width_, CV_8UC3, output->data.data(), output->step);
     if (yuyv(*msg)) {
       if (src.cols == 3 * dst.cols && src.rows == 3 * dst.rows) {
@@ -249,7 +257,7 @@ private:
       cv::Mat frame = pixels(msg);
       Image::UniquePtr output;
       if (msg->encoding != "bgr8") {
-        output = bgr(*msg, msg->width, msg->height);
+        output = bgr(msg->header, msg->width, msg->height);
         cv::Mat dst(msg->height, msg->width, CV_8UC3, output->data.data(), output->step);
         cv::cvtColor(frame, dst, yuyv(*msg) ? cv::COLOR_YUV2BGR_YUY2 : cv::COLOR_RGB2BGR);
         frame = dst;
@@ -275,7 +283,7 @@ private:
   }
 
   int output_width_, output_height_, jpeg_quality_;
-  double output_fps_, throttled_fps_;
+  double output_fps_, throttled_fps_, timestamp_offset_;
   cv::Mat pairs_;
   double next_fast_{}, next_hd_{};
   std::mutex hd_mutex_;

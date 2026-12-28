@@ -31,6 +31,7 @@
 #else
 #define CLOVER_HAS_MODERN_ARUCO 0
 #endif
+#include <rcl_interfaces/msg/parameter_descriptor.hpp>
 #include <rcl_interfaces/msg/set_parameters_result.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_components/register_node_macro.hpp>
@@ -194,9 +195,19 @@ public:
   explicit ArucoDetectNode(const rclcpp::NodeOptions & options)
   : Node("aruco_detect", options), tf_buffer_(get_clock())
   {
-    cv::setNumThreads(1);
+    // OpenCV's thread pool is shared by every component in the camera container.
+    rcl_interfaces::msg::ParameterDescriptor threads_descriptor;
+    threads_descriptor.read_only = true;
+    const int cv_threads = declare_parameter<int>("cv_threads", 2, threads_descriptor);
+    if (cv_threads < 0) {
+      throw std::invalid_argument("cv_threads must be nonnegative");
+    }
+    if (cv_threads > 0) {
+      cv::setNumThreads(cv_threads);
+    }
     enabled_ = declare_parameter<bool>("enabled", true);
     estimate_poses_ = declare_parameter<bool>("estimate_poses", true);
+    estimate_map_marker_poses_ = declare_parameter<bool>("estimate_map_marker_poses", false);
     send_tf_ = declare_parameter<bool>("send_tf", true);
     use_map_markers_ = declare_parameter<bool>("use_map_markers", false);
     waiting_for_map_ = use_map_markers_;
@@ -331,6 +342,7 @@ private:
       if (param.get_name() == "enabled") enabled_ = param.as_bool();
       if (param.get_name() == "length") length_ = param.as_double();
       if (param.get_name() == "estimate_poses") estimate_poses_ = param.as_bool();
+      if (param.get_name() == "estimate_map_marker_poses") estimate_map_marker_poses_ = param.as_bool();
       if (param.get_name() == "send_tf") send_tf_ = param.as_bool();
       if (param.get_name().starts_with("length_override.")) {
         length_overrides_[std::stoi(param.get_name().substr(16))] = param.as_double();
@@ -378,8 +390,6 @@ private:
     const bool estimate_pose = estimate_poses_ && info->k[0] > 0 && info->k[4] > 0;
     const bool publish_visualization = estimate_pose && vis_pub_->get_subscription_count() > 0;
     try {
-      const auto camera = camera_matrix(*info);
-      const auto distortion = distortion_coefficients(*info);
       const auto shared_image = cv_bridge::toCvShare(message, "mono8");
       const auto & grayscale = shared_image->image;
       std::vector<int> ids;
@@ -392,15 +402,16 @@ private:
       auto output = std::make_unique<MarkerArray>();
       output->header = message->header;
       output->markers.reserve(ids.size());
-      // The composed map node needs only corners. Preserve poses for other marker consumers.
-      const auto intra = marker_pub_->get_intra_process_subscription_count();
-      const bool need_map_poses = publish_debug || publish_visualization ||
-        intra > 1 || marker_pub_->get_subscription_count() > intra;
+      // The board solver only needs corners, even with external marker subscribers.
+      const bool need_map_poses = estimate_map_marker_poses_ || publish_debug || publish_visualization;
       const auto needs_pose = [&](int id) {
           return estimate_pose && (need_map_poses || !map_ids_.contains(id));
         };
+      const bool any_pose = std::any_of(ids.begin(), ids.end(), needs_pose);
+      const auto camera = any_pose ? camera_matrix(*info) : cv::Mat{};
+      const auto distortion = any_pose ? distortion_coefficients(*info) : cv::Mat{};
       geometry_msgs::msg::TransformStamped vertical;
-      if (!known_vertical_.empty() && std::any_of(ids.begin(), ids.end(), needs_pose)) {
+      if (any_pose && !known_vertical_.empty()) {
         try {
           vertical = tf_buffer_.lookupTransform(message->header.frame_id, known_vertical_,
             rclcpp::Time(message->header.stamp), rclcpp::Duration::from_seconds(transform_timeout_.count()));
@@ -478,6 +489,7 @@ private:
   }
 
   bool enabled_{true}, estimate_poses_{true}, send_tf_{true}, use_map_markers_{false};
+  bool estimate_map_marker_poses_{false};
   bool flip_vertical_{false}, auto_flip_{false};
   bool waiting_for_map_{false};
   double length_{0.22};
@@ -519,7 +531,6 @@ public:
   explicit ArucoMapNode(const rclcpp::NodeOptions & options)
   : Node("aruco_map", options), tf_buffer_(get_clock())
   {
-    cv::setNumThreads(1);
     map_file_ = declare_parameter<std::string>("map", "");
     enabled_ = declare_parameter<bool>("enabled", true);
     image_axis_ = declare_parameter<bool>("image_axis", true);
@@ -539,7 +550,7 @@ public:
     auto_flip_ = declare_parameter<bool>("auto_flip", false);
     put_markers_count_to_covariance_ = declare_parameter<bool>(
       "put_markers_count_to_covariance", false);
-    max_reprojection_error_ = declare_parameter<double>("max_reprojection_error", 4.0);
+    max_reprojection_error_ = declare_parameter<double>("max_reprojection_error", 5.0);
     const int min_markers = declare_parameter<int>("min_markers", 1);
     if (!std::isfinite(max_reprojection_error_) || max_reprojection_error_ < 0.0 ||
       min_markers < 1)
@@ -927,7 +938,7 @@ private:
     cv::Vec3d rotation, translation;
     std::vector<int> inliers;
     if (!cv::solvePnPRansac(object_points, image_points, camera_matrix_, distortion_,
-        rotation, translation, false, 100, static_cast<float>(max_reprojection_error_),
+        rotation, translation, false, 40, static_cast<float>(max_reprojection_error_),
         0.99, inliers, cv::SOLVEPNP_AP3P))
     {
       return false;
